@@ -230,6 +230,15 @@ FUSED_ONLY_SQL = """
   )
 """
 
+# The company of a quittance written by a fusion, read from its bordereau (tag CIE{id} of TBordereauCie, or
+# "{code}/{tc}/{periode}" of a legacy one): its police may not be in TPolice yet (a new contract), and the état / taux
+# of that company must still count it.
+BORDEREAU_COMPANY_SQL = """
+  CASE WHEN q.bordcie = 'O' THEN COALESCE(
+    (SELECT bc.code_compagnie FROM "{schema}"."TBordereauCie" bc WHERE 'CIE' || bc.id_bordereau = TRIM(q.num_bordcie)),
+    CASE WHEN TRIM(q.num_bordcie) ~ '^[0-9]+/' THEN CAST(SPLIT_PART(TRIM(q.num_bordcie), '/', 1) AS integer) END) END
+"""
+
 
 @router.get("/etat")
 def unpaid_statement(
@@ -270,7 +279,7 @@ def unpaid_statement(
         ),
         -- The quittances kept, chosen before the client / policy / company lookups.
         q AS MATERIALIZED (
-            SELECT q.*
+            SELECT q.*, {BORDEREAU_COMPANY_SQL.format(schema=schema)} AS cie_bordereau
             FROM "{schema}"."TQuittance" q
             WHERE TRIM(q.type_quittance) = 'P' AND q.solde_quittance > 0 AND COALESCE(q.annule, 'N') <> 'O'
               AND (:code = '' OR TRIM(q.code_client) = :code)
@@ -302,14 +311,14 @@ def unpaid_statement(
                COALESCE(g.montant, 0) AS regle, g.date_reglement,
                CASE WHEN :piece = 'avec' THEN q.solde_quittance - COALESCE(i.montant, 0) ELSE q.solde_quittance END AS solde,
                COALESCE(NULLIF(TRIM(p.risque), ''), '') AS risque, TRIM(q.observation) AS observation,
-               p.code_compagnie, TRIM(k.nom_compagnie) AS nom_compagnie, TRIM(b.nom_branche) AS nom_branche,
+               COALESCE(p.code_compagnie, q.cie_bordereau) AS code_compagnie, TRIM(k.nom_compagnie) AS nom_compagnie, TRIM(b.nom_branche) AS nom_branche,
                COALESCE(b.nom_branche ILIKE '%AUTO%', FALSE) OR (b.nom_branche IS NULL AND p.num_imat IS NOT NULL) AS automobile
         FROM q
         LEFT JOIN "{schema}"."TClient" c ON TRIM(c.code_client) = TRIM(q.code_client)
         LEFT JOIN instance i ON i.num_quittance = TRIM(q.num_quittance)
         LEFT JOIN reg g ON g.num_quittance = TRIM(q.num_quittance)
         LEFT JOIN pol p ON p.num_int = TRIM(q.num_int)
-        LEFT JOIN "{schema}"."TCompagnie" k ON k.code_compagnie = p.code_compagnie
+        LEFT JOIN "{schema}"."TCompagnie" k ON k.code_compagnie = COALESCE(p.code_compagnie, q.cie_bordereau)
         -- The policy's branch, else the company's longest branch code the policy number starts with.
         LEFT JOIN LATERAL (
             SELECT x.nom_branche FROM "{schema}"."TBranche" x
@@ -320,7 +329,7 @@ def unpaid_statement(
         ) b ON TRUE
         WHERE (:nom = '' OR c.nom_client ILIKE :nom_like)
           AND (:type_client = '' OR TRIM(c."Type_Client") = :type_client)
-          AND (CAST(:compagnie AS integer) IS NULL OR p.code_compagnie = CAST(:compagnie AS integer))
+          AND (CAST(:compagnie AS integer) IS NULL OR COALESCE(p.code_compagnie, q.cie_bordereau) = CAST(:compagnie AS integer))
         -- Clients by code, ascending as numbers (the codes are text: shorter first, then alphabetical).
         ORDER BY LENGTH(TRIM(q.code_client)), TRIM(q.code_client), k.nom_compagnie, q.echeance
         LIMIT :limit
@@ -343,7 +352,8 @@ RECOVERY_SQL = """
 WITH q AS MATERIALIZED (
     -- the premium quittances (type P, not cancelled) whose échéance falls in the period, of the statement's client / TC
     SELECT TRIM(q.num_quittance) AS num_quittance, TRIM(q.num_int) AS num_int, TRIM(q.code_client) AS code_client,
-           COALESCE(q.montant_quittance, 0) AS montant, GREATEST(COALESCE(q.solde_quittance, 0), 0) AS solde
+           COALESCE(q.montant_quittance, 0) AS montant, GREATEST(COALESCE(q.solde_quittance, 0), 0) AS solde,
+           {bordereau_company} AS cie_bordereau
     FROM "{schema}"."TQuittance" q
     WHERE TRIM(q.type_quittance) = 'P' AND COALESCE(q.annule, 'N') <> 'O'
       AND q.echeance >= :debut AND q.echeance < :lendemain
@@ -360,7 +370,7 @@ scope AS MATERIALIZED (
     -- of the statement's company / type of client
     SELECT q.* FROM q
     LEFT JOIN pol p ON p.num_int = q.num_int
-    WHERE (CAST(:compagnie AS integer) IS NULL OR p.code_compagnie = CAST(:compagnie AS integer))
+    WHERE (CAST(:compagnie AS integer) IS NULL OR COALESCE(p.code_compagnie, q.cie_bordereau) = CAST(:compagnie AS integer))
       AND (:type_client = '' OR q.code_client IN (SELECT TRIM(code_client) FROM "{schema}"."TClient" WHERE TRIM("Type_Client") = :type_client))
 ),
 instance AS (
@@ -403,7 +413,8 @@ def recovery_rate(
         start = today.replace(month=1, day=1)
         db.execute(text("SET LOCAL enable_nestloop = off"))  # TRIM joins on legacy tables: hash joins only
         def period(first: date, last: date) -> Any:
-            return db.execute(text(RECOVERY_SQL.format(schema=settings.db_schema, fused_only=FUSED_ONLY_SQL.format(schema=settings.db_schema))), {
+            return db.execute(text(RECOVERY_SQL.format(schema=settings.db_schema, fused_only=FUSED_ONLY_SQL.format(schema=settings.db_schema),
+                                                         bordereau_company=BORDEREAU_COMPANY_SQL.format(schema=settings.db_schema))), {
                 "code": code_client.strip(), "type_client": type_client, "compagnie": code_compagnie, "tc": tc, "piece": piece,
                 "debut": datetime.combine(first, time.min), "lendemain": datetime.combine(last + timedelta(days=1), time.min),
             }).mappings().one()
