@@ -1,7 +1,7 @@
 """Saisie des frais généraux, as in the legacy software.
 
 A frais général is a TDepense row of the agency: Typ_dep 'D' (frais généraux W.J, types D01..D16) or 'F' (M.J, F01..F17),
-code_type from ttype_dep, mod_dep the payment mode (C chèque, V virement, E espèces, T traite), num_cheq the pièce,
+code_type from ttype_dep, mod_dep the payment mode (C chèque, V virement, E espèces, T traite, B carte bancaire), num_cheq the pièce,
 objet_dep the observation and code_banque the agency account it is paid from. num_dep is numbered per Typ_dep.
 """
 from datetime import date, datetime, timedelta
@@ -26,7 +26,13 @@ router = APIRouter(prefix="/api/frais-generaux", tags=["Frais généraux"], depe
 # lists them all (crédit 'E', débit 'D' and 'S').
 NATURES = {"D": "Frais Généraux (W.J)", "E": "Recettes diverses", "S": "Sorties diverses"}
 NATURE_CODES = "".join(NATURES)
-MODES = {"C": "Chèque", "V": "Virement", "E": "Espèces", "T": "Traite"}
+MODES = {"C": "Chèque", "V": "Virement", "E": "Espèces", "T": "Traite", "B": "Carte bancaire"}
+# Types no longer offered when a frais is entered (companies the agency no longer works with); their history stays.
+HIDDEN_TYPES = {"RCOMM STAR M. JEMMALI", "RCOMM BIAT ASSUR M. JEMMALI", "RCOMM MAE W. JEMMALI"}
+
+
+def _label_key(label: Any) -> str:
+    return " ".join(str(label or "").upper().split())
 
 
 def _plain(row: Any) -> dict[str, Any]:
@@ -47,7 +53,7 @@ def _fail(exc: SQLAlchemyError) -> HTTPException:
 class FraisCreate(BaseModel):
     nature: str = Field(pattern=f"^[{NATURE_CODES}]$")
     code_type: str = Field(min_length=1, max_length=10)
-    mode: str = Field(pattern="^[CVET]$")
+    mode: str = Field(pattern="^[CVETB]$")
     date_dep: date
     num_piece: str | None = Field(default=None, max_length=20)
     date_piece: date | None = None
@@ -77,7 +83,8 @@ def options(db: Session = Depends(get_db)) -> dict[str, Any]:
     except SQLAlchemyError as exc:
         raise _fail(exc) from exc
     return {
-        "natures": [{"code": code, "libelle": label, "types": [dict(t) for t in types if t["nature"] == code]} for code, label in NATURES.items()],
+        "natures": [{"code": code, "libelle": label, "types": [dict(t) for t in types if t["nature"] == code and _label_key(t["libelle"]) not in HIDDEN_TYPES]}
+                    for code, label in NATURES.items()],
         "modes": [{"code": code, "libelle": label} for code, label in MODES.items()],
         "banques": [dict(row) for row in banks],
         "banque_par_nature": {row["nature"]: row["code_banque"] for row in last},
