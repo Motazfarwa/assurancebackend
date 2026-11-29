@@ -159,7 +159,7 @@ def search_receipts(
     db.execute(text("SET LOCAL enable_nestloop = off"))
     rows = db.execute(
         text(
-            f"SELECT q.*, TRIM(c.nom_client) AS nom_client, TRIM(p.num_police) AS num_police, {BRANCH_EXPRESSION} AS branche, "
+            f"SELECT q.*, TRIM(c.nom_client) AS nom_client, COALESCE(NULLIF(TRIM(p.num_police), ''), TRIM(q.num_int)) AS num_police, {BRANCH_EXPRESSION} AS branche, "
             "TRIM(co.nom_compagnie) AS nom_compagnie "
             'FROM dbo."TQuittance" q '
             'LEFT JOIN dbo."TPolice" p ON TRIM(p.num_int) = TRIM(q.num_int) '
