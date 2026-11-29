@@ -239,6 +239,17 @@ BORDEREAU_COMPANY_SQL = """
     CASE WHEN TRIM(q.num_bordcie) ~ '^[0-9]+/' THEN CAST(SPLIT_PART(TRIM(q.num_bordcie), '/', 1) AS integer) END) END
 """
 
+# One-time exception: quittances the company dealt with late, counted (état des impayés, taux de recouvrement) in
+# another month than their échéance; the échéance shown stays the real one. Quittance -> date counted.
+ECHEANCE_REPORTEE = {
+    "1181161": "2026-12-01",  # BH, échéance 25/11/2026, traitée en retard : comptée avec décembre 2026 (une seule fois)
+}
+ECHEANCE_SQL = (
+    "CASE TRIM(q.num_quittance) "
+    + " ".join(f"WHEN '{num}' THEN TIMESTAMP '{day}'" for num, day in ECHEANCE_REPORTEE.items())
+    + " ELSE q.echeance END"
+) if ECHEANCE_REPORTEE else "q.echeance"
+
 
 @router.get("/etat")
 def unpaid_statement(
@@ -285,8 +296,8 @@ def unpaid_statement(
               AND (:code = '' OR TRIM(q.code_client) = :code)
               AND (:tc = '' OR UPPER(TRIM(q.tc)) = :tc)
               AND (NOT :mise OR q.mised = 'O' OR q.observation ILIKE '%mise en demeure%')
-              AND (CAST(:debut AS timestamp) IS NULL OR q.echeance >= CAST(:debut AS timestamp))
-              AND (CAST(:fin AS timestamp) IS NULL OR q.echeance < CAST(:fin AS timestamp))
+              AND (CAST(:debut AS timestamp) IS NULL OR {ECHEANCE_SQL} >= CAST(:debut AS timestamp))
+              AND (CAST(:fin AS timestamp) IS NULL OR {ECHEANCE_SQL} < CAST(:fin AS timestamp))
               {FUSED_ONLY_SQL.format(schema=schema)}
         ),
         -- The latest version of each policy, read once (a per-row lookup on TRIM(num_int) cannot use an index).
@@ -356,7 +367,7 @@ WITH q AS MATERIALIZED (
            {bordereau_company} AS cie_bordereau
     FROM "{schema}"."TQuittance" q
     WHERE TRIM(q.type_quittance) = 'P' AND COALESCE(q.annule, 'N') <> 'O'
-      AND q.echeance >= :debut AND q.echeance < :lendemain
+      AND {echeance} >= :debut AND {echeance} < :lendemain
       AND (:code = '' OR TRIM(q.code_client) = :code)
       AND (:tc = '' OR UPPER(TRIM(q.tc)) = :tc)
       {fused_only}
@@ -414,7 +425,8 @@ def recovery_rate(
         db.execute(text("SET LOCAL enable_nestloop = off"))  # TRIM joins on legacy tables: hash joins only
         def period(first: date, last: date) -> Any:
             return db.execute(text(RECOVERY_SQL.format(schema=settings.db_schema, fused_only=FUSED_ONLY_SQL.format(schema=settings.db_schema),
-                                                         bordereau_company=BORDEREAU_COMPANY_SQL.format(schema=settings.db_schema))), {
+                                                         bordereau_company=BORDEREAU_COMPANY_SQL.format(schema=settings.db_schema),
+                                                         echeance=ECHEANCE_SQL)), {
                 "code": code_client.strip(), "type_client": type_client, "compagnie": code_compagnie, "tc": tc, "piece": piece,
                 "debut": datetime.combine(first, time.min), "lendemain": datetime.combine(last + timedelta(days=1), time.min),
             }).mappings().one()
