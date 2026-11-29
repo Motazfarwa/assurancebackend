@@ -187,6 +187,8 @@ def list_partial_payments(
         ) d ON TRUE
         WHERE q.solde_quittance > 0.01 AND q.solde_quittance < q.montant_quittance
           AND q.type_quittance = 'P' AND COALESCE(q.annule, 'N') <> 'O'
+          -- only the quittances of a company (no « Sans compagnie » group)
+          AND k.code_compagnie IS NOT NULL
           AND (:code = '' OR TRIM(q.code_client) = :code)
           AND (:nom = '' OR c.nom_client ILIKE :nom_like)
           AND (CAST(:debut AS timestamp) IS NULL OR q.echeance >= CAST(:debut AS timestamp))

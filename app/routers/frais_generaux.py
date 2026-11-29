@@ -29,6 +29,8 @@ NATURE_CODES = "".join(NATURES)
 MODES = {"C": "Chèque", "V": "Virement", "E": "Espèces", "T": "Traite", "B": "Carte bancaire"}
 # Types no longer offered when a frais is entered (companies the agency no longer works with); their history stays.
 HIDDEN_TYPES = {"RCOMM STAR M. JEMMALI", "RCOMM BIAT ASSUR M. JEMMALI", "RCOMM MAE W. JEMMALI"}
+# Types left out of the état des frais généraux (and no longer entered): « Entrées diverses ».
+HIDDEN_ETAT_CODES = ["E01"]
 
 
 def _label_key(label: Any) -> str:
@@ -83,7 +85,8 @@ def options(db: Session = Depends(get_db)) -> dict[str, Any]:
     except SQLAlchemyError as exc:
         raise _fail(exc) from exc
     return {
-        "natures": [{"code": code, "libelle": label, "types": [dict(t) for t in types if t["nature"] == code and _label_key(t["libelle"]) not in HIDDEN_TYPES]}
+        "natures": [{"code": code, "libelle": label, "types": [dict(t) for t in types if t["nature"] == code and _label_key(t["libelle"]) not in HIDDEN_TYPES
+                                                                   and t["code_type"] not in HIDDEN_ETAT_CODES]}
                     for code, label in NATURES.items()],
         "modes": [{"code": code, "libelle": label} for code, label in MODES.items()],
         "banques": [dict(row) for row in banks],
@@ -109,8 +112,9 @@ def list_frais(
                    TRIM(d."Typ_dep") AS nature
             FROM dbo."TDepense" d LEFT JOIN dbo.ttype_dep t ON TRIM(t.code_type) = TRIM(d.code_type)
             WHERE TRIM(d."Typ_dep") = ANY(:natures) AND d.date_dep >= :debut AND d.date_dep < :fin
+              AND NOT (COALESCE(TRIM(d.code_type), '') = ANY(:hidden))
             ORDER BY d.date_dep DESC, d.num_dep DESC
-        """), {"natures": ["D", "E"] if nature == "T" else [nature], "debut": debut, "fin": fin + timedelta(days=1)}).mappings().all()
+        """), {"natures": ["D", "E"] if nature == "T" else [nature], "debut": debut, "fin": fin + timedelta(days=1), "hidden": HIDDEN_ETAT_CODES}).mappings().all()
     except SQLAlchemyError as exc:
         raise _fail(exc) from exc
     items = [_plain(row) for row in rows]
