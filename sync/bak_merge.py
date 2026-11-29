@@ -157,6 +157,50 @@ def apply(c, it):
     return f"-{d} lignes de l'app, +{n} lignes de l'ancien logiciel"
 
 
+# The police numbers of these companies are written ANNEE + BRANCHE + NUMERO in the app (201601110896), while the old
+# software still writes BRANCHE + ANNEE + NUMERO (011201610896): the .BAK copy is renumbered before it is compared, so
+# the app keeps the new numbers (sync/renumerotation_polices.sql did it once for the app tables).
+RENUMBER_COMPANIES = ["GAT"]
+POLICE_COLUMNS = ["num_int", "num_int1", "num_int2", "num_police"]
+
+
+def renumber_bak(c) -> str:
+    """Renumbers the police numbers of RENUMBER_COMPANIES in the lowercase twins (the .BAK copy) of the app tables."""
+    if not c.execute(text("SELECT to_regclass('dbo.tpolice')")).scalar():
+        return "pas de copie .BAK de TPolice"
+    c.execute(text("DROP TABLE IF EXISTS renum_bak"))
+    c.execute(text("""
+        CREATE TEMP TABLE renum_bak AS
+        SELECT DISTINCT TRIM(p.num_int) AS ancien,
+               SUBSTRING(TRIM(p.num_int) FROM 4 FOR 4) || LEFT(TRIM(p.num_int), 3) || SUBSTRING(TRIM(p.num_int) FROM 8) AS nouveau
+        FROM dbo.tpolice p
+        JOIN dbo."TCompagnie" k ON k.code_compagnie = p.code_compagnie
+        WHERE UPPER(TRIM(k.nom_compagnie)) = ANY(:companies)
+          AND TRIM(p.num_int) ~ '^[0-9]{3}(19|20)[0-9]{2}[0-9]+$'
+          AND EXISTS (SELECT 1 FROM dbo."TBranche" b WHERE b.code_compagnie = p.code_compagnie AND TRIM(b.code_branche) = LEFT(TRIM(p.num_int), 3))
+    """), {"companies": RENUMBER_COMPANIES})
+    # an old number shared with another company's police, or a new one already taken: left alone
+    c.execute(text("""DELETE FROM renum_bak m WHERE EXISTS (SELECT 1 FROM dbo.tpolice o JOIN dbo."TCompagnie" k ON k.code_compagnie = o.code_compagnie
+                      WHERE TRIM(o.num_int) = m.ancien AND UPPER(TRIM(k.nom_compagnie)) <> ALL(:companies))
+                      OR EXISTS (SELECT 1 FROM dbo.tpolice o WHERE TRIM(o.num_int) = m.nouveau)"""), {"companies": RENUMBER_COMPANIES})
+    count = c.execute(text("SELECT COUNT(*) FROM renum_bak")).scalar()
+    # the branch the app reads from the number's start, kept on the police
+    c.execute(text("""UPDATE dbo.tpolice p SET code_branche = LEFT(m.ancien, 3) FROM renum_bak m
+                      WHERE TRIM(p.num_int) = m.ancien AND COALESCE(TRIM(p.code_branche), '') = ''"""))
+    twins = c.execute(text("""
+        SELECT c.table_name, c.column_name FROM information_schema.columns c
+        WHERE c.table_schema = 'dbo' AND LOWER(c.column_name) = ANY(:cols) AND c.data_type IN ('character varying', 'character', 'text')
+          AND c.table_name = LOWER(c.table_name)
+          AND EXISTS (SELECT 1 FROM information_schema.tables a WHERE a.table_schema = 'dbo' AND a.table_type = 'BASE TABLE'
+                      AND LOWER(a.table_name) = c.table_name AND a.table_name <> c.table_name)
+    """), {"cols": POLICE_COLUMNS}).all()
+    rows = 0
+    for table, column in twins:
+        rows += c.execute(text(f"UPDATE dbo.{q(table)} x SET {q(column)} = m.nouveau FROM renum_bak m WHERE TRIM(x.{q(column)}) = m.ancien")).rowcount
+    c.execute(text("DROP TABLE renum_bak"))
+    return f"{count} polices {'/'.join(RENUMBER_COMPANIES)} renumérotées dans la copie .BAK ({rows} lignes)"
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--apply", action="store_true")
@@ -178,6 +222,14 @@ def main() -> int:
         print("Chargement de", args.load)
         subprocess.run([str(PG_BIN / "psql.exe"), "-v", "ON_ERROR_STOP=1", "-q", "-d", libpq(url), "-f", args.load], check=True,
                        env={**os.environ, "PGOPTIONS": "-c search_path=dbo"})
+
+    if args.apply:
+        # the .BAK copy in the app's numbering first, so the GAT polices are not put back in the old order
+        with create_engine(url, connect_args={"options": WORK_MEM.strip()}).begin() as c:
+            c.execute(text("SET statement_timeout = 0"))
+            print("Renumérotation :", renumber_bak(c))
+    else:
+        print("Simulation : la copie .BAK n'est renumérotée qu'avec --apply (les polices GAT y paraissent donc différentes).")
 
     ro = create_engine(url, connect_args={"options": "-c default_transaction_read_only=on" + WORK_MEM})
     with ro.connect() as c:
