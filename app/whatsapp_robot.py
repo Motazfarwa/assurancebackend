@@ -195,12 +195,31 @@ def configured() -> bool:
 
 def send_document(number: str, pdf: bytes, filename: str, caption: str) -> None:
     """The PDF with the message as caption, to the client's WhatsApp (raises when the robot is not connected)."""
-    if _state["statut"] != "connecte":
-        start()
+    connected = False
+    try:
+        connected = bool(_client is not None and _client.is_connected)
+    except Exception:  # noqa: BLE001
+        connected = False
+    if _state["statut"] != "connecte" or not connected:
+        # the link dropped (server restarted, connection replaced): the robot reconnects with the saved session
+        if _state["statut"] == "connecte" and not connected:
+            restart()
+        else:
+            start()
         if not _wait(("connecte",), 30):
             raise RuntimeError("le robot WhatsApp n’est pas connecté (Administration → WhatsApp : scannez le QR code).")
-    from neonize.utils import build_jid
-    _client.send_document(build_jid(number), pdf, caption=caption[:1000] or None, filename=filename, mimetype="application/pdf")
+    # WhatsApp gives the account's own address for the number (many accounts are now reached by a hidden id, not by
+    # number@s.whatsapp.net): a message sent to a made-up address is accepted but never delivered.
+    answers = _client.is_on_whatsapp(f"+{number}")
+    found = next((answer for answer in answers if getattr(answer, "IsIn", False)), None)
+    if found is None:
+        raise RuntimeError(f"le numéro +{number} n’a pas de compte WhatsApp.")
+    jid = found.JID
+    if not getattr(jid, "User", ""):
+        from neonize.utils import build_jid
+        jid = build_jid(number)
+    response = _client.send_document(jid, pdf, caption=caption[:1000] or None, filename=filename, mimetype="application/pdf")
+    logger.info("WhatsApp robot: mémoire sent to %s@%s (message %s)", jid.User, jid.Server, getattr(response, "ID", "?"))
 
 
 def start_if_linked() -> None:
