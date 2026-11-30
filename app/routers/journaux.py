@@ -608,6 +608,52 @@ def post_expenses(payload: ComptabiliserDepenses, db: Session = Depends(get_db))
     return {"comptabilisees": len(ids)}
 
 
+class CocheDepense(BaseModel):
+    num_dep: int
+    coche: bool
+
+
+class CocheDepenses(BaseModel):
+    date: date
+    items: list[CocheDepense] = Field(min_length=1, max_length=2000)
+
+
+@router.put("/depense/coche")
+def tick_expenses(payload: CocheDepenses, db: Session = Depends(get_db)) -> dict[str, Any]:
+    """A tick in the journal de dépense comptabilises the dépense at once on the journal date (Comptabiliser 'O',
+    Date_Comptabiliser = the date); an untick takes a dépense comptabilisée in the half month of that journal (up to the
+    date) back out (Comptabiliser 'N', to comptabiliser again)."""
+    day = payload.date
+    half_start = day.replace(day=1) if day.day <= 15 else day.replace(day=16)
+    wanted = {item.num_dep: item.coche for item in payload.items}
+    declared: list[int] = []
+    withdrawn: list[int] = []
+    try:
+        db.execute(text("SELECT pg_advisory_xact_lock(hashtext('journal:D:' || :j))"), {"j": day.isoformat()})
+        for line in _expenses(db, None, day, True, None, sorted(wanted), done_from=half_start):
+            number = line["num_dep"]
+            if wanted.get(number) and not line["comptabilise"]:
+                declared.append(number)
+            elif wanted.get(number) is False and line["comptabilise"]:
+                withdrawn.append(number)
+        if declared:
+            db.execute(text(
+                """UPDATE dbo."TDepense" SET "Comptabiliser" = 'O', "Date_Comptabiliser" = :d
+                   WHERE TRIM("Typ_dep") = 'T' AND num_dep = ANY(CAST(:ids AS int[])) AND COALESCE("Comptabiliser", 'N') <> 'O'"""
+            ), {"d": day, "ids": declared})
+        if withdrawn:
+            db.execute(text(
+                """UPDATE dbo."TDepense" SET "Comptabiliser" = 'N', "Date_Comptabiliser" = NULL
+                   WHERE TRIM("Typ_dep") = 'T' AND num_dep = ANY(CAST(:ids AS int[]))
+                     AND "Date_Comptabiliser" >= :debut AND "Date_Comptabiliser" < :fin"""
+            ), {"ids": withdrawn, "debut": half_start, "fin": day + timedelta(days=1)})
+        db.commit()
+    except SQLAlchemyError as exc:
+        db.rollback()
+        raise _fail(exc) from exc
+    return {"date": day.isoformat(), "comptabilisees": declared, "retirees": withdrawn}
+
+
 # ---------------------------------------------------------------------------------------------
 # Etat des moins perçus & trop perçus
 # ---------------------------------------------------------------------------------------------
