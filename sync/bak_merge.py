@@ -160,7 +160,7 @@ def apply(c, it):
 # The police numbers of these companies are written ANNEE + BRANCHE + NUMERO in the app (201601110896), while the old
 # software still writes BRANCHE + ANNEE + NUMERO (011201610896): the .BAK copy is renumbered before it is compared, so
 # the app keeps the new numbers (sync/renumerotation_polices.sql did it once for the app tables).
-RENUMBER_COMPANIES = ["GAT"]
+RENUMBER_COMPANIES = ["GAT", "BH ASSURANCES", "AMINA"]
 POLICE_COLUMNS = ["num_int", "num_int1", "num_int2", "num_police"]
 
 
@@ -177,6 +177,8 @@ def renumber_bak(c) -> str:
         JOIN dbo."TCompagnie" k ON k.code_compagnie = p.code_compagnie
         WHERE UPPER(TRIM(k.nom_compagnie)) = ANY(:companies)
           AND TRIM(p.num_int) ~ '^[0-9]{3}(19|20)[0-9]{2}[0-9]+$'
+          -- a real year (a number already renumbered, 2012 + 074..., would read « 2074 »)
+          AND SUBSTRING(TRIM(p.num_int) FROM 4 FOR 4)::int BETWEEN 1990 AND EXTRACT(YEAR FROM now())::int + 1
           AND EXISTS (SELECT 1 FROM dbo."TBranche" b WHERE b.code_compagnie = p.code_compagnie AND TRIM(b.code_branche) = LEFT(TRIM(p.num_int), 3))
     """), {"companies": RENUMBER_COMPANIES})
     # an old number shared with another company's police, or a new one already taken: left alone
