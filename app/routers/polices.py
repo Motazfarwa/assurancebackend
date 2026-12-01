@@ -618,12 +618,12 @@ def list_all_polices():
 
 
 # N° police typed in Gestion des polices: the polices whose number (or dossier number) contains what is typed, the
-# ones starting with it first, of the company chosen when there is one; 15 at most.
+# ones starting with it first, the newest first, of the company chosen when there is one; 50 at most.
 @router.get("/suggestions")
 def police_suggestions(
     q: str = Query(min_length=2, max_length=20),
     code_compagnie: int | None = None,
-    limit: int = Query(default=15, ge=1, le=50),
+    limit: int = Query(default=50, ge=1, le=100),
 ) -> dict[str, Any]:
     typed = re.sub(r"\s", "", q)
     if len(typed) < 2:
@@ -644,7 +644,10 @@ def police_suggestions(
             ORDER BY TRIM(p.num_police), TRIM(p.num_int), p.effet DESC NULLS LAST
             """
         ), {"like": like, "prefix": like[1:], "c": code_compagnie}).mappings().all()
-    items = sorted((dict(row) for row in rows), key=lambda row: (not row["starts"], row["etat"] not in ("AN", "RV"), row["num_police"] or ""))[:limit]
+    # the newest numbers first (the year is in the number: 2026 before 2025), then the ones starting with what is typed
+    # and the ones in force first (a stable sort keeps the newest first inside each group)
+    items = sorted((dict(row) for row in rows), key=lambda row: (row["effet"] is not None, row["effet"] or date.min, row["num_police"] or ""), reverse=True)
+    items = sorted(items, key=lambda row: (not row["starts"], row["etat"] not in ("AN", "RV")))[:limit]
     for item in items:
         item.pop("starts", None)
         item["effet"] = item["effet"].isoformat()[:10] if item["effet"] else None
