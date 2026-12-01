@@ -1068,8 +1068,9 @@ WITH pol AS MATERIALIZED (  -- the policies of the company / the police asked fo
 ),
 q AS MATERIALIZED (
     SELECT q.num_quittance, TRIM(q.code_client) AS code_client, TRIM(COALESCE(q.type_quittance, '')) = 'R' AS ristourne,
-           -- the prime is what the client pays: montant_quittance (prime_total less the timbre, 0.5 to 3 TND, on many)
-           COALESCE(q.montant_quittance, q.prime_total, 0) AS prime_total, COALESCE(q.commission, 0) AS commission,
+           -- the prime is prime_total, as the legacy ImpComptesClient: montant_quittance adds the transport / timbre /
+           -- attestation fees (3 TND on many: DUSE ADRIANO 854,751 and not 857,751); the règlement stays montant - solde
+           COALESCE(q.prime_total, q.montant_quittance, 0) AS prime_total, COALESCE(q.commission, 0) AS commission,
            COALESCE(q.montant_quittance, 0) AS montant, GREATEST(COALESCE(q.solde_quittance, 0), 0) AS solde
     FROM dbo."TQuittance" q
     WHERE COALESCE(q.annule, 'N') <> 'O'
@@ -1136,7 +1137,7 @@ q AS MATERIALIZED (
     SELECT TRIM(q.code_client) AS code_client, q.echeance::date AS echeance, TRIM(q.num_int) AS num_int,
            TRIM(q.num_quittance) AS num_quittance,
            -- a ristourne (type R, stored positive) is negative
-           CASE WHEN TRIM(COALESCE(q.type_quittance, '')) = 'R' THEN -ABS(COALESCE(q.montant_quittance, q.prime_total, 0)) ELSE COALESCE(q.montant_quittance, q.prime_total, 0) END AS prime,
+           CASE WHEN TRIM(COALESCE(q.type_quittance, '')) = 'R' THEN -ABS(COALESCE(q.prime_total, q.montant_quittance, 0)) ELSE COALESCE(q.prime_total, q.montant_quittance, 0) END AS prime,
            -- what the client settled on it and what is still to pay (none for a ristourne)
            CASE WHEN TRIM(COALESCE(q.type_quittance, '')) = 'R' THEN 0 ELSE GREATEST(COALESCE(q.montant_quittance, 0) - GREATEST(COALESCE(q.solde_quittance, 0), 0), 0) END AS regle,
            CASE WHEN TRIM(COALESCE(q.type_quittance, '')) = 'R' THEN 0 ELSE GREATEST(COALESCE(q.solde_quittance, 0), 0) END AS reste
