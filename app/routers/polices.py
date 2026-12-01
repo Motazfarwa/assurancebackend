@@ -38,6 +38,19 @@ GARANTIES_DDL = """
 """
 
 
+# « Terme » oui / non of a police (Gestion des polices): TPolice has no column for it, it is kept beside it.
+TERME_DDL = """
+    CREATE TABLE IF NOT EXISTS dbo."TPoliceTerme" (
+        num_int character varying(20) PRIMARY KEY,
+        terme character(1) NOT NULL
+    )
+"""
+TERME_UPSERT = (
+    'INSERT INTO dbo."TPoliceTerme" (num_int, terme) VALUES (:num_int, :terme) '
+    'ON CONFLICT (num_int) DO UPDATE SET terme = EXCLUDED.terme'
+)
+
+
 CARTE_VERTE_DDL = """
     CREATE TABLE IF NOT EXISTS dbo."TQuittanceCarteVerte" (
         num_quittance character varying(15) PRIMARY KEY,
@@ -260,6 +273,10 @@ def create_police_with_quittance(
                     "prime_total": q.prime_total if q else None,
                 }
             )
+
+            if p.terme is not None:
+                conn.execute(text(TERME_DDL))
+                conn.execute(text(TERME_UPSERT), {"num_int": internal_id, "terme": "O" if p.terme else "N"})
 
             garanties = payload.garanties.model_dump() if payload.garanties else {}
             if any(value is not None for value in garanties.values()):
@@ -513,6 +530,16 @@ def get_police_detail(
         except SQLAlchemyError:
             conn.rollback()  # table not created yet: no guarantees saved so far
             garanties_row = None
+
+        try:
+            terme = conn.execute(
+                text('SELECT terme FROM dbo."TPoliceTerme" WHERE TRIM(num_int) = :i'),
+                {"i": str(police.get("num_int") or "").strip()},
+            ).scalar()
+        except SQLAlchemyError:
+            conn.rollback()  # table not created yet: no terme recorded so far
+            terme = None
+        police["terme"] = None if terme is None else terme.strip().upper() == "O"
 
         try:
             revalorisation_row = conn.execute(

@@ -157,38 +157,41 @@ def apply(c, it):
     return f"-{d} lignes de l'app, +{n} lignes de l'ancien logiciel"
 
 
-# The police numbers of these companies are written ANNEE + BRANCHE + NUMERO in the app (201601110896), while the old
-# software still writes BRANCHE + ANNEE + NUMERO (011201610896): the .BAK copy is renumbered before it is compared, so
-# the app keeps the new numbers (sync/renumerotation_polices.sql did it once for the app tables).
-RENUMBER_COMPANIES = ["GAT", "BH ASSURANCES", "AMINA"]
+# The police numbers are written ANNEE + BRANCHE + NUMERO in the app (201601110896, CARTE 1997250897), while the old
+# software still writes BRANCHE + ANNEE + NUMERO (011201610896, CARTE 2519970897): the .BAK copy is renumbered before it
+# is compared, so the app keeps the new numbers (sync/renumerotation_toutes_compagnies.sql did it for the app tables).
+# Every company: its branch code has "Nbr_Chiffre_Code" digits (CARTE 2, GAT 3), the year must be the police's own
+# (date de création / effet, one year apart at most: STAR 521196219 is not « 1962 »).
 POLICE_COLUMNS = ["num_int", "num_int1", "num_int2", "num_police"]
 
 
 def renumber_bak(c) -> str:
-    """Renumbers the police numbers of RENUMBER_COMPANIES in the lowercase twins (the .BAK copy) of the app tables."""
+    """Renumbers the police numbers BRANCHE + ANNEE + NUMERO in the lowercase twins (the .BAK copy) of the app tables."""
     if not c.execute(text("SELECT to_regclass('dbo.tpolice')")).scalar():
         return "pas de copie .BAK de TPolice"
     c.execute(text("DROP TABLE IF EXISTS renum_bak"))
     c.execute(text("""
         CREATE TEMP TABLE renum_bak AS
-        SELECT DISTINCT TRIM(p.num_int) AS ancien,
-               SUBSTRING(TRIM(p.num_int) FROM 4 FOR 4) || LEFT(TRIM(p.num_int), 3) || SUBSTRING(TRIM(p.num_int) FROM 8) AS nouveau
+        SELECT DISTINCT p.code_compagnie, l.n, TRIM(p.num_int) AS ancien,
+               SUBSTRING(TRIM(p.num_int) FROM l.n + 1 FOR 4) || LEFT(TRIM(p.num_int), l.n) || SUBSTRING(TRIM(p.num_int) FROM l.n + 5) AS nouveau
         FROM dbo.tpolice p
         JOIN dbo."TCompagnie" k ON k.code_compagnie = p.code_compagnie
-        WHERE UPPER(TRIM(k.nom_compagnie)) = ANY(:companies)
-          AND TRIM(p.num_int) ~ '^[0-9]{3}(19|20)[0-9]{2}[0-9]+$'
-          -- a real year (a number already renumbered, 2012 + 074..., would read « 2074 »)
-          AND SUBSTRING(TRIM(p.num_int) FROM 4 FOR 4)::int BETWEEN 1990 AND EXTRACT(YEAR FROM now())::int + 1
-          AND EXISTS (SELECT 1 FROM dbo."TBranche" b WHERE b.code_compagnie = p.code_compagnie AND TRIM(b.code_branche) = LEFT(TRIM(p.num_int), 3))
-    """), {"companies": RENUMBER_COMPANIES})
+        CROSS JOIN LATERAL (SELECT COALESCE(NULLIF(k."Nbr_Chiffre_Code", 0), 3) AS n) l
+        WHERE TRIM(p.num_int) ~ ('^[0-9]{' || l.n || '}(19|20)[0-9]{2}[0-9]+$')
+          AND EXISTS (SELECT 1 FROM dbo."TBranche" b WHERE b.code_compagnie = p.code_compagnie AND TRIM(b.code_branche) = LEFT(TRIM(p.num_int), l.n))
+          AND SUBSTRING(TRIM(p.num_int) FROM l.n + 1 FOR 4)::int
+              BETWEEN EXTRACT(YEAR FROM LEAST(p.date_creation, p.effet))::int - 1 AND EXTRACT(YEAR FROM GREATEST(p.date_creation, p.effet))::int + 1
+    """))
     # an old number shared with another company's police, or a new one already taken: left alone
-    c.execute(text("""DELETE FROM renum_bak m WHERE EXISTS (SELECT 1 FROM dbo.tpolice o JOIN dbo."TCompagnie" k ON k.code_compagnie = o.code_compagnie
-                      WHERE TRIM(o.num_int) = m.ancien AND UPPER(TRIM(k.nom_compagnie)) <> ALL(:companies))
-                      OR EXISTS (SELECT 1 FROM dbo.tpolice o WHERE TRIM(o.num_int) = m.nouveau)"""), {"companies": RENUMBER_COMPANIES})
+    c.execute(text("""DELETE FROM renum_bak m
+                      WHERE EXISTS (SELECT 1 FROM dbo.tpolice o WHERE TRIM(o.num_int) = m.ancien AND o.code_compagnie IS DISTINCT FROM m.code_compagnie)
+                         OR EXISTS (SELECT 1 FROM dbo.tpolice o WHERE TRIM(o.num_int) = m.nouveau)"""))
     count = c.execute(text("SELECT COUNT(*) FROM renum_bak")).scalar()
-    # the branch the app reads from the number's start, kept on the police
-    c.execute(text("""UPDATE dbo.tpolice p SET code_branche = LEFT(m.ancien, 3) FROM renum_bak m
-                      WHERE TRIM(p.num_int) = m.ancien AND COALESCE(TRIM(p.code_branche), '') = ''"""))
+    # the branch the app reads from the number's start, kept on the police (empty or not a branch of its company)
+    c.execute(text("""UPDATE dbo.tpolice p SET code_branche = LEFT(m.ancien, m.n) FROM renum_bak m
+                      WHERE TRIM(p.num_int) = m.ancien
+                        AND NOT EXISTS (SELECT 1 FROM dbo."TBranche" b WHERE b.code_compagnie = p.code_compagnie
+                                        AND TRIM(b.code_branche) = TRIM(COALESCE(p.code_branche, '')))"""))
     twins = c.execute(text("""
         SELECT c.table_name, c.column_name FROM information_schema.columns c
         WHERE c.table_schema = 'dbo' AND LOWER(c.column_name) = ANY(:cols) AND c.data_type IN ('character varying', 'character', 'text')
@@ -200,7 +203,7 @@ def renumber_bak(c) -> str:
     for table, column in twins:
         rows += c.execute(text(f"UPDATE dbo.{q(table)} x SET {q(column)} = m.nouveau FROM renum_bak m WHERE TRIM(x.{q(column)}) = m.ancien")).rowcount
     c.execute(text("DROP TABLE renum_bak"))
-    return f"{count} polices {'/'.join(RENUMBER_COMPANIES)} renumérotées dans la copie .BAK ({rows} lignes)"
+    return f"{count} polices renumérotées dans la copie .BAK ({rows} lignes)"
 
 
 def main() -> int:

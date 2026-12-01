@@ -20,6 +20,8 @@ router = APIRouter(prefix="/api", tags=["Modification polices et quittances"], d
 class PoliceUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    terme: bool | None = None  # « Terme » oui / non (dbo."TPoliceTerme")
+
     effet: datetime | None = None
     expiration: datetime | None = None
     echeance: str | None = None
@@ -112,6 +114,21 @@ def _employee_commission_only(db: Session, user: dict[str, Any], table_name: str
 def update_police(num_int: str, payload: PoliceUpdate, user: dict[str, Any] = Depends(require_current_user), db: Session = Depends(get_db)) -> dict[str, str]:
     values = payload.model_dump(exclude_unset=True)
     _employee_commission_only(db, user, "TPolice", "num_int", num_int, values)
+    # « Terme » oui / non: kept in dbo."TPoliceTerme" (TPolice has no column for it)
+    if "terme" in values:
+        terme = values.pop("terme")
+        try:
+            from app.routers.polices import TERME_DDL, TERME_UPSERT
+            if terme is None:
+                if db.execute(text("SELECT to_regclass('dbo.\"TPoliceTerme\"')")).scalar():
+                    db.execute(text('DELETE FROM dbo."TPoliceTerme" WHERE TRIM(num_int) = :num_int'), {"num_int": num_int.strip()})
+            else:
+                db.execute(text(TERME_DDL))
+                db.execute(text(TERME_UPSERT), {"num_int": num_int.strip(), "terme": "O" if terme else "N"})
+            db.commit()
+        except SQLAlchemyError as exc:
+            db.rollback()
+            raise HTTPException(status_code=503, detail="Impossible d'enregistrer le terme.") from exc
     values = {key: (None if value is None else "O" if value else "N") if key in POLICE_FLAGS else value for key, value in values.items()}
     if values.get("etat"):
         values["etat"] = values["etat"].strip().upper()[:2]

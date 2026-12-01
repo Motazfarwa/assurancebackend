@@ -28,6 +28,7 @@ class PoliceCreate(BaseModel):
     tous_risque: Optional[bool] = None
     hors_taxe: Optional[bool] = None
     flotte: Optional[bool] = None  # fleet contract: its vehicles are entered in "Véhicules de la flotte"
+    terme: Optional[bool] = None  # « Terme » oui / non of Gestion des polices (dbo."TPoliceTerme", TPolice has no column)
 
     risque: Optional[str] = None
     num_imat: Optional[str] = None

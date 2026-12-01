@@ -174,3 +174,63 @@ def delete_frais(nature: str, number: int, db: Session = Depends(get_db)) -> Res
         db.rollback()
         raise _fail(exc) from exc
     return Response(status_code=204)
+
+
+# ---------------------------------------------------------------------------------------------
+# Etat détaillé des comptes dépenses (legacy « Mouvement Comptes Dépense », ImpMvtCompte)
+# ---------------------------------------------------------------------------------------------
+# A compte dépense is a type of frais (ttype_dep: W. Fonctionnement des locaux, RCOMM GAT W. JEMMALI, Entrées diverses…).
+# Its movements between two dates: a recette (Typ_dep 'E') is a crédit, a dépense (D, F, S) a débit. Solde de départ:
+# every movement of the account before the first day (RCOMM GAT at 01/10/2026: 1 698 219,67, as the legacy); solde:
+# départ + crédits − débits.
+ACCOUNT_NATURES = ["D", "E", "S", "F"]
+
+
+@router.get("/comptes")
+def expense_accounts(db: Session = Depends(get_db)) -> list[dict[str, Any]]:
+    """The comptes dépense: every type of frais (dépenses, recettes, sorties, M.J), in the order of their codes."""
+    try:
+        rows = db.execute(text(
+            "SELECT TRIM(code_type) AS code_type, TRIM(libelle) AS libelle, TRIM(typ_dep) AS nature FROM dbo.ttype_dep "
+            "WHERE TRIM(typ_dep) = ANY(:natures) ORDER BY code_type"
+        ), {"natures": ACCOUNT_NATURES}).mappings().all()
+    except SQLAlchemyError as exc:
+        raise _fail(exc) from exc
+    return [dict(row) for row in rows]
+
+
+@router.get("/compte")
+def expense_account_statement(
+    code_type: str = Query(..., min_length=1, max_length=10), debut: date = Query(...), fin: date = Query(...),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """The movements of a compte dépense between debut and fin, with the solde de départ and the solde."""
+    if fin < debut:
+        raise HTTPException(status_code=422, detail="La date de fin précède la date de début.")
+    code = code_type.strip()
+    try:
+        account = db.execute(text("SELECT TRIM(code_type) AS code_type, TRIM(libelle) AS libelle, TRIM(typ_dep) AS nature "
+                                  "FROM dbo.ttype_dep WHERE TRIM(code_type) = :c"), {"c": code}).mappings().first()
+        if account is None:
+            raise HTTPException(status_code=404, detail=f"Compte {code} introuvable.")
+        depart = db.execute(text("""
+            SELECT COALESCE(SUM(CASE WHEN TRIM("Typ_dep") = 'E' THEN mont_dep ELSE -mont_dep END), 0)
+            FROM dbo."TDepense" WHERE TRIM(code_type) = :c AND TRIM("Typ_dep") = ANY(:natures) AND date_dep < :debut
+        """), {"c": code, "natures": ACCOUNT_NATURES, "debut": debut}).scalar()
+        rows = db.execute(text("""
+            SELECT d.num_dep, TRIM(d."Typ_dep") AS nature, d.date_dep::date AS date_dep, TRIM(d.objet_dep) AS libelle,
+                   CASE WHEN TRIM(d."Typ_dep") = 'E' THEN 0 ELSE d.mont_dep END AS debit,
+                   CASE WHEN TRIM(d."Typ_dep") = 'E' THEN d.mont_dep ELSE 0 END AS credit,
+                   TRIM(d.mod_dep) AS mode, TRIM(d.num_cheq) AS num_piece, TRIM(d.code_banque) AS code_banque
+            FROM dbo."TDepense" d
+            WHERE TRIM(d.code_type) = :c AND TRIM(d."Typ_dep") = ANY(:natures) AND d.date_dep >= :debut AND d.date_dep < :fin
+            ORDER BY d.date_dep, d.num_dep
+        """), {"c": code, "natures": ACCOUNT_NATURES, "debut": debut, "fin": fin + timedelta(days=1)}).mappings().all()
+    except SQLAlchemyError as exc:
+        raise _fail(exc) from exc
+    items = [{**_plain(row), "mode_libelle": MODES.get(str(row["mode"] or "").strip(), row["mode"])} for row in rows]
+    debit = round(sum(float(item["debit"] or 0) for item in items), 3)
+    credit = round(sum(float(item["credit"] or 0) for item in items), 3)
+    depart = round(float(depart or 0), 3)
+    return {"compte": dict(account), "solde_depart": depart, "total_debit": debit, "total_credit": credit,
+            "solde": round(depart + credit - debit, 3), "items": items}
