@@ -133,8 +133,8 @@ def create_police_with_quittance(
 ):
     p = payload.police
     q = payload.quittance
-    if q is None and not p.flotte:
-        raise HTTPException(status_code=422, detail="La quittance est obligatoire pour une police qui n'est pas une flotte.")
+    # a police can be created alone ("Créer la police" of Gestion des polices): its quittance is entered afterwards in
+    # Gestion des quittances
 
     try:
         with engine.begin() as conn:
@@ -344,7 +344,7 @@ def create_police_with_quittance(
                     conn.execute(text(CARTE_VERTE_INSERT), carte_verte_params(receipt_id, payload.carte_verte))
 
         return {
-            "message": "Police et quittance créées",
+            "message": "Police et quittance créées" if q is not None else "Police créée",
             "num_int": internal_id,
             "num_police": policy_number,
             "num_quittance": receipt_id if q is not None else None,
