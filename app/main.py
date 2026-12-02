@@ -64,9 +64,12 @@ app = FastAPI(title="Assurance API", version="0.1.0", lifespan=lifespan)
 app.middleware("http")(audit_middleware)  # history of the users' actions (TMouchard)
 app.add_middleware(
     CORSMiddleware,
-    # Sites allowed to call this API: the current ones, plus CORS_ORIGINS (for example the frontend's address on OVH).
+    # Sites allowed to call this API: the fixed ones below, plus CORS_ORIGINS if set on Render.
     allow_origins=list(dict.fromkeys([
+        "https://assurance-pro.tn",
+        "https://www.assurance-pro.tn",
         "https://assurancefrontend.onrender.com",
+        "http://localhost:3000",
         "http://localhost:5173",
         *settings.cors_origins,
     ])),
