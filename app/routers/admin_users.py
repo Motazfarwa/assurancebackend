@@ -6,6 +6,7 @@ from sqlalchemy import delete, insert, select, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from app import login_security
 from app.auth import hash_password, require_admin
 from app.database import get_db
 from app.routers.auth import users_table
@@ -19,6 +20,7 @@ class UserCreate(BaseModel):
     password: str = Field(min_length=1, max_length=256)
     lieu: str | None = Field(default=None, max_length=255)
     code_depot: str = Field(default="01", min_length=1, max_length=3)
+    email: str | None = Field(default=None, max_length=254)
 
 
 class UserUpdate(BaseModel):
@@ -26,6 +28,8 @@ class UserUpdate(BaseModel):
     lieu: str | None = Field(default=None, max_length=255)
     # True: the account is archived (kept, but it can no longer log in); False: reactivated.
     archive: bool | None = None
+    # the address the login codes are sent to ("" removes it)
+    email: str | None = Field(default=None, max_length=254)
 
 
 def _is_admin_name(name: str) -> bool:
@@ -34,14 +38,22 @@ def _is_admin_name(name: str) -> bool:
 
 @router.get("")
 def list_users(db: Session = Depends(get_db)) -> dict[str, list[dict[str, Any]]]:
+    login_security.ensure_tables(db)
     table = users_table(db)
     try:
-        archived = table.c.archive if "archive" in table.c else None
-        columns = [table.c.Nom_Utilisateur, table.c.lieu, table.c.Code_Depot] + ([archived] if archived is not None else [])
-        rows = db.execute(select(*columns).where(table.c.Nom_Utilisateur.is_not(None)).order_by(table.c.Nom_Utilisateur)).all()
+        rows = db.execute(select(table).where(table.c.Nom_Utilisateur.is_not(None)).order_by(table.c.Nom_Utilisateur)).mappings().all()
+        devices = login_security.device_count(db)
     except SQLAlchemyError as exc:
         raise HTTPException(status_code=503, detail="Impossible de charger les utilisateurs.") from exc
-    return {"items": [{"username": str(row[0]), "lieu": row[1], "code_depot": row[2], "archive": bool(row[3]) if len(row) > 3 else False} for row in rows]}
+    return {"items": [{"username": str(row["Nom_Utilisateur"]), "lieu": row["lieu"], "code_depot": row.get("Code_Depot"),
+                       "archive": bool(row.get("archive")), "email": row.get("email") or "",
+                       "appareils": devices.get(str(row["Nom_Utilisateur"]).lower(), 0)} for row in rows]}
+
+
+@router.post("/{username}/reset-devices")
+def reset_user_devices(username: str, db: Session = Depends(get_db)) -> dict[str, Any]:
+    """Every browser of the user asks the email code again at its next connection."""
+    return {"username": username, "appareils": login_security.reset_devices(db, username)}
 
 
 @router.post("", status_code=201)
@@ -50,10 +62,16 @@ def create_user(payload: UserCreate, db: Session = Depends(get_db)) -> dict[str,
     username = payload.username.strip()
     if not username:
         raise HTTPException(status_code=422, detail="Le nom d'utilisateur est obligatoire.")
+    email = (payload.email or "").strip()
+    if email and not login_security.valid_email(email):
+        raise HTTPException(status_code=422, detail="L’email n’est pas valide.")
+    login_security.ensure_tables(db)
+    table = users_table(db)
     try:
         if db.execute(select(table.c.Nom_Utilisateur).where(table.c.Nom_Utilisateur == username).limit(1)).first() is not None:
             raise HTTPException(status_code=409, detail="Ce nom d'utilisateur existe déjà.")
-        db.execute(insert(table).values(Code_Depot=payload.code_depot, Nom_Utilisateur=username, ModP=hash_password(payload.password), lieu=payload.lieu))
+        db.execute(insert(table).values(Code_Depot=payload.code_depot, Nom_Utilisateur=username, ModP=hash_password(payload.password), lieu=payload.lieu,
+                                        **({"email": email} if "email" in table.c else {})))
         db.commit()
     except SQLAlchemyError as exc:
         db.rollback()
@@ -75,6 +93,13 @@ def update_user(username: str, payload: UserUpdate, db: Session = Depends(get_db
         if "archive" not in table.c:
             raise HTTPException(status_code=503, detail="L’archivage n’est pas disponible sur cette base.")
         values["archive"] = payload.archive
+    if payload.email is not None:
+        email = payload.email.strip()
+        if email and not login_security.valid_email(email):
+            raise HTTPException(status_code=422, detail="L’email n’est pas valide.")
+        login_security.ensure_tables(db)
+        table = users_table(db)
+        values["email"] = email or None
     if not values:
         raise HTTPException(status_code=422, detail="Aucune modification fournie.")
     try:

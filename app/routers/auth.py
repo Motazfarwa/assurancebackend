@@ -1,13 +1,14 @@
 import hmac
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 from sqlalchemy import MetaData, Table, func, select, text, update
 from sqlalchemy.exc import NoSuchTableError, OperationalError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.auth import ACCESS_TOKEN_LIFETIME_SECONDS, create_access_token, create_refresh_token, decode_refresh_token, hash_password, require_current_user, verify_password
+from app import login_security
 from app.config import settings
 from app.database import get_db
 
@@ -18,6 +19,21 @@ router = APIRouter(prefix="/api/auth", tags=["Authentication"])
 class LoginRequest(BaseModel):
     username: str = Field(min_length=1, max_length=25)
     password: str = Field(min_length=1, max_length=256)
+    # the token of a browser already verified by a code: no code asked again
+    device_token: str | None = Field(default=None, max_length=200)
+
+
+class CodeRequest(BaseModel):
+    challenge: str = Field(min_length=1, max_length=64)
+    code: str = Field(min_length=1, max_length=12)
+
+
+class ChallengeRequest(BaseModel):
+    challenge: str = Field(min_length=1, max_length=64)
+
+
+class DeviceRequest(BaseModel):
+    device_token: str = Field(min_length=1, max_length=200)
 
 
 _archive_ready = False
@@ -97,13 +113,38 @@ def list_login_users(lieu: str = Query(default="", max_length=255), db: Session 
         raise HTTPException(status_code=503, detail="Impossible de charger les utilisateurs.") from exc
     return {"items": [str(name) for name in rows if str(name).strip()]}
 
+def _admin_email(db: Session) -> str:
+    """The predefined administrator's email: the one of the « Journal du jour » module, else JOURNAL_REPORT_EMAIL."""
+    from app.routers.journal_employe import _report_email
+
+    return _report_email(db)
+
+
+def _user_row(db: Session, username: str) -> Any:
+    table = users_table(db)
+    login_security.ensure_tables(db)
+    return db.execute(select(table).where(table.c.Nom_Utilisateur == username).limit(1)).mappings().first()
+
+
+def _second_step(db: Session, username: str, lieu: Any, email: str | None, device_token: str | None) -> dict[str, Any]:
+    """After the password: a trusted browser is signed in; any other gets a code by email first."""
+    trusted = login_security.trusted_user(db, device_token)
+    if trusted is not None and trusted.casefold() == username.casefold():
+        return {**_session_payload(username, lieu), "device_token": device_token}
+    if not login_security.valid_email(email):
+        raise HTTPException(status_code=403, detail="Aucun email n’est enregistré pour ce compte : demandez à l’administrateur de l’ajouter "
+                                                    "(Gestion des utilisateurs) pour recevoir le code de connexion.")
+    return login_security.start_challenge(db, username, str(email).strip())
+
+
 @router.post("/login")
 def login(credentials: LoginRequest, db: Session = Depends(get_db)) -> dict[str, Any]:
     if _is_predefined_admin(credentials.username):
         if not hmac.compare_digest(credentials.password.encode("utf-8"), settings.admin_password.encode("utf-8")):
             raise HTTPException(status_code=401, detail="Nom d'utilisateur ou mot de passe incorrect.")
-        return _session_payload(settings.admin_username, None)
+        return _second_step(db, settings.admin_username, None, _admin_email(db), credentials.device_token)
     table = users_table(db)
+    login_security.ensure_tables(db)
     row = db.execute(select(table).where(table.c.Nom_Utilisateur == credentials.username).limit(1)).mappings().first()
     if row is None or row["ModP"] is None:
         raise HTTPException(status_code=401, detail="Nom d'utilisateur ou mot de passe incorrect.")
@@ -119,7 +160,40 @@ def login(credentials: LoginRequest, db: Session = Depends(get_db)) -> dict[str,
         except SQLAlchemyError as exc:
             db.rollback()
             raise HTTPException(status_code=503, detail="Impossible de sécuriser le mot de passe. Appliquez la migration SQL fournie.") from exc
-    return _session_payload(str(row["Nom_Utilisateur"]), row["lieu"])
+    return _second_step(db, str(row["Nom_Utilisateur"]), row["lieu"], dict(row).get("email"), credentials.device_token)
+
+
+def _signed_in(db: Session, username: str) -> tuple[str, Any]:
+    """The user's name and lieu, if the account may still sign in."""
+    if _is_predefined_admin(username):
+        return settings.admin_username, None
+    row = _user_row(db, username)
+    if row is None or is_archived(row):
+        raise HTTPException(status_code=401, detail="Session invalide ou expirée.")
+    return str(row["Nom_Utilisateur"]), row["lieu"]
+
+
+@router.post("/login/verify")
+def verify_login_code(payload: CodeRequest, request: Request, db: Session = Depends(get_db)) -> dict[str, Any]:
+    """The code received by email: the session opens and the browser is trusted from now on."""
+    username, lieu = _signed_in(db, login_security.check_code(db, payload.challenge, payload.code))
+    device_token = login_security.trust_device(db, username, request.headers.get("user-agent"))
+    return {**_session_payload(username, lieu), "device_token": device_token}
+
+
+@router.post("/login/resend")
+def resend_login_code(payload: ChallengeRequest, db: Session = Depends(get_db)) -> dict[str, Any]:
+    return login_security.resend_code(db, payload.challenge)
+
+
+@router.post("/device-session")
+def device_session(payload: DeviceRequest, db: Session = Depends(get_db)) -> dict[str, Any]:
+    """A trusted browser opened again: a new session without password nor code (refused once the admin reset it)."""
+    trusted = login_security.trusted_user(db, payload.device_token)
+    if trusted is None:
+        raise HTTPException(status_code=401, detail="Ce navigateur n’est plus reconnu : connectez-vous.")
+    username, lieu = _signed_in(db, trusted)
+    return {**_session_payload(username, lieu), "device_token": payload.device_token}
 
 
 @router.post("/refresh")
