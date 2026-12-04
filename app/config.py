@@ -74,7 +74,7 @@ class Settings(BaseSettings):
     admin_username: str = "admin"
     admin_password: str = "123"
     # where the predefined administrator's login code is sent (override with ADMIN_EMAIL)
-    admin_email: str = "farwamotez@gmail.com"
+    admin_email: str = "wj@assurances.tn"
     auth_secret_key: str = Field(default_factory=lambda: secrets.token_urlsafe(48))
     # CORS_ORIGINS: the extra sites allowed to call the API, as a JSON list (["https://a.tn", "https://b.tn"]) or simply
     # separated by commas or spaces (https://a.tn,https://b.tn); a malformed value no longer stops the server.
