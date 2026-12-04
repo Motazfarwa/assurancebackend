@@ -3,7 +3,7 @@ to the email saved on the user's account. The browser is then trusted: it stays 
 browser opens a new session) and is never asked the code again, until the administrator resets the user's browsers.
 
 App tables (not in the old software, untouched by the .BAK syncs), created when first needed:
-- dbo.app_login_code: the codes sent (only their hash), valid 10 minutes, 5 tries;
+- dbo.app_login_code: the codes sent (only their hash), valid 3 minutes, 5 tries;
 - dbo.app_trusted_device: the trusted browsers (only the hash of their token).
 The user's email is the app column "email" of the user table (kept by the .BAK syncs, as "archive").
 """
@@ -21,7 +21,7 @@ from sqlalchemy.orm import Session
 
 from app.config import settings
 
-CODE_LIFETIME = dt.timedelta(minutes=10)
+CODE_LIFETIME = dt.timedelta(minutes=3)
 CODE_TRIES = 5
 RESEND_AFTER = dt.timedelta(seconds=60)
 EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
@@ -119,11 +119,11 @@ def _send_code(email: str, username: str, code: str) -> None:
         raise HTTPException(status_code=503, detail="L’envoi d’emails n’est pas configuré sur le serveur : le code ne peut pas être envoyé.")
     subject = f"Code de connexion : {code}"
     body = (f"Bonjour {username},\n\nVotre code de vérification pour vous connecter à Gestion Assurances : {code}\n\n"
-            "Il est valable 10 minutes. Si vous n’avez pas demandé à vous connecter, ignorez cet email et prévenez l’administrateur.")
+            "Il est valable 3 minutes. Si vous n’avez pas demandé à vous connecter, ignorez cet email et prévenez l’administrateur.")
     body_html = (f'<div style="font-family:Arial,sans-serif;color:#233c4b;font-size:14px"><p>Bonjour {username},</p>'
                  '<p>Votre code de vérification pour vous connecter à Gestion Assurances :</p>'
                  f'<p style="font-size:28px;font-weight:700;letter-spacing:6px;color:#1b7369;margin:12px 0">{code}</p>'
-                 '<p style="color:#587079">Il est valable 10 minutes. Si vous n’avez pas demandé à vous connecter, ignorez cet email '
+                 '<p style="color:#587079">Il est valable 3 minutes. Si vous n’avez pas demandé à vous connecter, ignorez cet email '
                  'et prévenez l’administrateur.</p></div>')
     try:
         _send_email(email, subject, body, body_html)
