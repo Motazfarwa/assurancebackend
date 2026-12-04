@@ -1,6 +1,6 @@
-"""Double authentication of the login: the first connection from a browser asks, after the password, a 6-digit code sent
-to the email saved on the user's account. The browser is then trusted: it stays signed in (a device token kept in the
-browser opens a new session) and is never asked the code again, until the administrator resets the user's browsers.
+"""Double authentication of the login: the first connection of an account from a browser asks, after the password, a
+6-digit code sent to the email saved on the account. The account is then trusted on that browser (a device token kept in
+the browser): its next connections ask the password only, until the administrator resets the user's browsers.
 
 App tables (not in the old software, untouched by the .BAK syncs), created when first needed:
 - dbo.app_login_code: the codes sent (only their hash), valid 3 minutes, 5 tries;

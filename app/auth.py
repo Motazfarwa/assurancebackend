@@ -4,6 +4,7 @@ import hmac
 import json
 import secrets
 import time
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from fastapi import Depends, HTTPException
@@ -16,6 +17,19 @@ bearer = HTTPBearer(auto_error=False)
 ACCESS_TOKEN_LIFETIME_SECONDS = 15 * 60
 REFRESH_TOKEN_LIFETIME_SECONDS = 7 * 24 * 60 * 60
 HASH_ITERATIONS = 600_000
+# Every account is signed out each day at 18:00 Tunisian time (UTC+1, no summer time): a session opened before the last
+# 18:00 is no longer accepted, nor renewed. A connection after 18:00 lasts until the next day's 18:00.
+TUNIS = timezone(timedelta(hours=1))
+DAILY_LOGOUT_HOUR = 18
+
+
+def last_daily_logout(now: float | None = None) -> int:
+    """The time (epoch seconds) of the last 18:00 in Tunis, at or before now."""
+    current = datetime.fromtimestamp(time.time() if now is None else now, TUNIS)
+    cutoff = current.replace(hour=DAILY_LOGOUT_HOUR, minute=0, second=0, microsecond=0)
+    if cutoff > current:
+        cutoff -= timedelta(days=1)
+    return int(cutoff.timestamp())
 
 
 def _b64encode(value: bytes) -> str:
@@ -71,6 +85,8 @@ def _decode_token(token: str, expected_type: str) -> dict[str, Any]:
         claims = json.loads(_b64decode(payload))
         if claims.get("exp", 0) < int(time.time()) or not claims.get("sub"):
             raise ValueError("Expired or incomplete token")
+        if claims.get("iat", 0) < last_daily_logout():
+            raise ValueError("Signed out at 18:00")
         if claims.get("typ", "access") != expected_type:
             raise ValueError("Wrong token type")
         return claims

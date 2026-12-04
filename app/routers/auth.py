@@ -1,12 +1,13 @@
+import hmac
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
-from sqlalchemy import MetaData, Table, func, select, text
+from sqlalchemy import MetaData, Table, func, select, text, update
 from sqlalchemy.exc import NoSuchTableError, OperationalError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from app.auth import ACCESS_TOKEN_LIFETIME_SECONDS, create_access_token, create_refresh_token, decode_refresh_token, require_current_user
+from app.auth import ACCESS_TOKEN_LIFETIME_SECONDS, create_access_token, create_refresh_token, decode_refresh_token, hash_password, require_current_user, verify_password
 from app import login_security
 from app.config import settings
 from app.database import get_db
@@ -17,8 +18,7 @@ router = APIRouter(prefix="/api/auth", tags=["Authentication"])
 
 class LoginRequest(BaseModel):
     username: str = Field(min_length=1, max_length=25)
-    # no longer asked: the login is the user name, then the code sent to the user's email (kept for older pages)
-    password: str | None = Field(default=None, max_length=256)
+    password: str = Field(min_length=1, max_length=256)
     # the token of a browser already verified by a code: no code asked again
     device_token: str | None = Field(default=None, max_length=200)
 
@@ -30,10 +30,6 @@ class CodeRequest(BaseModel):
 
 class ChallengeRequest(BaseModel):
     challenge: str = Field(min_length=1, max_length=64)
-
-
-class DeviceRequest(BaseModel):
-    device_token: str = Field(min_length=1, max_length=200)
 
 
 _archive_ready = False
@@ -137,17 +133,29 @@ def _second_step(db: Session, username: str, lieu: Any, email: str | None, devic
 
 @router.post("/login")
 def login(credentials: LoginRequest, db: Session = Depends(get_db)) -> dict[str, Any]:
-    """The user name only (no password): a browser trusted for this user is signed in, any other gets a code sent to the
+    """User name and password; then a browser trusted for this user is signed in, any other first gets a code sent to the
     email saved on the account (the administrator's: ADMIN_EMAIL), to give at /login/verify."""
     if _is_predefined_admin(credentials.username):
+        if not hmac.compare_digest(credentials.password.encode("utf-8"), settings.admin_password.encode("utf-8")):
+            raise HTTPException(status_code=401, detail="Nom d'utilisateur ou mot de passe incorrect.")
         return _second_step(db, settings.admin_username, None, _admin_email(db), credentials.device_token)
     table = users_table(db)
     login_security.ensure_tables(db)
     row = db.execute(select(table).where(table.c.Nom_Utilisateur == credentials.username).limit(1)).mappings().first()
-    if row is None:
-        raise HTTPException(status_code=401, detail="Utilisateur inconnu.")
+    if row is None or row["ModP"] is None:
+        raise HTTPException(status_code=401, detail="Nom d'utilisateur ou mot de passe incorrect.")
+    matches, needs_upgrade = verify_password(credentials.password, str(row["ModP"]))
+    if not matches:
+        raise HTTPException(status_code=401, detail="Nom d'utilisateur ou mot de passe incorrect.")
     if is_archived(row):
         raise HTTPException(status_code=403, detail="Ce compte est archivé : demandez à l’administrateur de le réactiver.")
+    if needs_upgrade:
+        try:
+            db.execute(update(table).where(table.c.Nom_Utilisateur == credentials.username).values(ModP=hash_password(credentials.password)))
+            db.commit()
+        except SQLAlchemyError as exc:
+            db.rollback()
+            raise HTTPException(status_code=503, detail="Impossible de sécuriser le mot de passe. Appliquez la migration SQL fournie.") from exc
     return _second_step(db, str(row["Nom_Utilisateur"]), row["lieu"], dict(row).get("email"), credentials.device_token)
 
 
@@ -172,16 +180,6 @@ def verify_login_code(payload: CodeRequest, request: Request, db: Session = Depe
 @router.post("/login/resend")
 def resend_login_code(payload: ChallengeRequest, db: Session = Depends(get_db)) -> dict[str, Any]:
     return login_security.resend_code(db, payload.challenge)
-
-
-@router.post("/device-session")
-def device_session(payload: DeviceRequest, db: Session = Depends(get_db)) -> dict[str, Any]:
-    """A trusted browser opened again: a new session without password nor code (refused once the admin reset it)."""
-    trusted = login_security.trusted_user(db, payload.device_token)
-    if trusted is None:
-        raise HTTPException(status_code=401, detail="Ce navigateur n’est plus reconnu : connectez-vous.")
-    username, lieu = _signed_in(db, trusted)
-    return {**_session_payload(username, lieu), "device_token": payload.device_token}
 
 
 @router.post("/refresh")
