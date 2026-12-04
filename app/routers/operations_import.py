@@ -5,8 +5,10 @@
   RDetRegCli line per quittance paid, whose solde goes down (as « Gestion des chèques » does). The file has no quittance
   number: the quittance is found by its police + échéance (+ prime when several); a line whose quittance is not found
   for sure is not saved. What the pièce pays over its quittances is the trop perçu line, as the app writes it.
-- Technique, Opé D, and Divers: TDepense, with the nature and type chosen in the import window (the file does not say
-  them); the entrées (Opé R) of Divers are Entrées diverses ('E').
+- Technique, Opé D, and Divers: TDepense. The file does not say their nature and type: unless given, they are taken from
+  the database (_auto_kind): a claim's branch (as the app's claim payments), else the type of the earlier dépenses of the
+  same bénéficiaire or claim / ristourne number, else the type most used for the nature. The entrées (Opé R) of Divers
+  are Entrées diverses ('E').
 
 Two steps: `apply` false only says what would be saved (nothing written), true saves it all in one transaction. A line
 already in the database (same client, pièce, date and amount) is never saved twice. The next .BAK sync replaces these
@@ -227,6 +229,47 @@ def _check_kind(db: Session, kind: ExpenseKind | None, what: str) -> ExpenseKind
     return kind
 
 
+# the type of a claim payment by the claim's branch, as « Règlement sinistre » writes it (sinistres.CLAIM_EXPENSE_TYPES)
+CLAIM_TYPES = {1: "T04", 2: "T03", 12: "T06"}
+
+
+def _auto_kind(db: Session, line: Line, natures: tuple[str, ...], cache: dict[str, Any]) -> ExpenseKind | None:
+    """The nature and type of a dépense / entrée of the file, from the database (None: no type known for these natures)."""
+    mode = "C" if _text(line.num_cheq) else "E"
+    number = _text(line.sin_rist)
+    if "T" in natures and number:
+        branch = db.execute(text(
+            'SELECT "Code_Type_Branche" FROM dbo."Sinistre" WHERE TRIM("Num_Sinistre_Compagnie_Assure") = :n OR TRIM("Num_Sinistre_Agence") = :n LIMIT 1'
+        ), {"n": number}).scalar()
+        if branch is not None:
+            return ExpenseKind(typ_dep="T", code_type=CLAIM_TYPES.get(int(branch), "T05"), mod_dep=mode)
+    keys = [("sinistre", number), ("objet_dep", _text(line.beneficiaire))]
+    for column, value in keys:
+        if not value:
+            continue
+        row = db.execute(text(
+            f'SELECT TRIM("Typ_dep") AS typ, TRIM(code_type) AS code FROM dbo."TDepense" WHERE TRIM("Typ_dep") = ANY(:natures) '
+            f"AND TRIM({column}) = :v AND TRIM(COALESCE(code_type, '')) <> '' ORDER BY date_dep DESC LIMIT 1"
+        ), {"natures": list(natures), "v": value}).mappings().first()
+        if row is not None:
+            return ExpenseKind(typ_dep=row["typ"], code_type=row["code"], mod_dep=mode)
+    key = ",".join(natures)
+    if key not in cache:
+        cache[key] = db.execute(text(
+            'SELECT TRIM("Typ_dep") AS typ, TRIM(code_type) AS code FROM dbo."TDepense" WHERE TRIM("Typ_dep") = ANY(:natures) '
+            "AND TRIM(COALESCE(code_type, '')) <> '' GROUP BY 1, 2 ORDER BY count(*) DESC LIMIT 1"
+        ), {"natures": list(natures)}).mappings().first()
+    row = cache[key]
+    return ExpenseKind(typ_dep=row["typ"], code_type=row["code"], mod_dep=mode) if row is not None else None
+
+
+def _plan_auto(db: Session, index: int, line: Line, natures: tuple[str, ...], cache: dict[str, Any]) -> dict[str, Any]:
+    kind = _auto_kind(db, line, natures, cache)
+    if kind is None:
+        return {"ok": False, "results": [_result(line, index, "ignore", "Aucun type de dépense connu dans la base pour cette opération.")]}
+    return _plan_expense(db, index, line, kind)
+
+
 def _plan_expense(db: Session, index: int, line: Line, kind: ExpenseKind) -> dict[str, Any]:
     montant = _money(line.reglement)
     if line.date_op is None or montant <= 0:
@@ -263,19 +306,23 @@ def import_operations(payload: ImportIn, user: dict[str, Any] = Depends(require_
     expenses = [(i, line) for i, line in items if line.ope.upper() == "D"]
     try:
         plans: list[dict[str, Any]] = []
+        cache: dict[str, Any] = {}
+
+        def expenses_of(lines: list[tuple[int, Line]], given: ExpenseKind | None, natures: tuple[str, ...], what: str) -> list[dict[str, Any]]:
+            if not lines:
+                return []
+            if given is not None:  # a type given by the caller, the same for every line
+                kind = _check_kind(db, given, what)
+                return [_plan_expense(db, i, line, kind) for i, line in lines]
+            return [_plan_auto(db, i, line, natures, cache) for i, line in lines]
+
         if payload.type == "technique":
             used: dict[str, float] = {}
             plans += [_plan_payment(db, group, used) for group in _payments(receipts)]
-            if expenses:
-                kind = _check_kind(db, payload.depense, "dépenses")
-                plans += [_plan_expense(db, i, line, kind) for i, line in expenses]
+            plans += expenses_of(expenses, payload.depense, ("T",), "dépenses")
         else:
-            if expenses:
-                kind = _check_kind(db, payload.depense, "dépenses")
-                plans += [_plan_expense(db, i, line, kind) for i, line in expenses]
-            if receipts:
-                kind = _check_kind(db, payload.entree, "entrées")
-                plans += [_plan_expense(db, i, line, kind) for i, line in receipts]
+            plans += expenses_of(expenses, payload.depense, ("S", "D", "F"), "dépenses")
+            plans += expenses_of(receipts, payload.entree, ("E",), "entrées")
         results = sorted((result for plan in plans for result in plan["results"]), key=lambda result: result["index"])
         saved = 0
         if payload.apply:
