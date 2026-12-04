@@ -135,6 +135,11 @@ def start_challenge(db: Session, username: str, email: str) -> dict[str, Any]:
     """Sends a new code to the user's email; the earlier codes of the user stop working."""
     ensure_tables(db)
     s = _schema()
+    recent = db.execute(text(f'SELECT created_at FROM "{s}".app_login_code WHERE lower(username) = lower(:u) AND NOT used '
+                             'AND expires_at > now() ORDER BY created_at DESC LIMIT 1'), {"u": username}).scalar()
+    if recent is not None and (wait := recent + RESEND_AFTER - _now()).total_seconds() > 0:
+        raise HTTPException(status_code=429, detail=f"Un code vient d’être envoyé à {mask_email(email)} : patientez {int(wait.total_seconds()) + 1} s "
+                                                    "avant d’en demander un nouveau.")
     code = f"{secrets.randbelow(1_000_000):06d}"
     challenge = secrets.token_urlsafe(24)
     db.execute(text(f'UPDATE "{s}".app_login_code SET used = true WHERE lower(username) = lower(:u) AND NOT used'), {"u": username})
@@ -174,7 +179,4 @@ def check_code(db: Session, challenge: str, code: str) -> str:
 
 def resend_code(db: Session, challenge: str) -> dict[str, Any]:
     row = _challenge_row(db, challenge)
-    wait = row["created_at"] + RESEND_AFTER - _now()
-    if wait.total_seconds() > 0:
-        raise HTTPException(status_code=429, detail=f"Patientez {int(wait.total_seconds()) + 1} s avant de demander un nouveau code.")
     return start_challenge(db, str(row["username"]), str(row["email"]))

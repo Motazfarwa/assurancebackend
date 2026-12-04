@@ -1,8 +1,10 @@
 from pathlib import Path
+import json
 import secrets
+from typing import Annotated, Any
 
 from pydantic import Field, field_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
@@ -71,8 +73,25 @@ class Settings(BaseSettings):
     # Predefined administrator, authenticated without the user table (override with ADMIN_PASSWORD).
     admin_username: str = "admin"
     admin_password: str = "123"
+    # where the predefined administrator's login code is sent (override with ADMIN_EMAIL)
+    admin_email: str = "wj@assurances.tn"
     auth_secret_key: str = Field(default_factory=lambda: secrets.token_urlsafe(48))
-    cors_origins: list[str] = ["http://localhost:3000", "http://127.0.0.1:3000"]
+    # CORS_ORIGINS: the extra sites allowed to call the API, as a JSON list (["https://a.tn", "https://b.tn"]) or simply
+    # separated by commas or spaces (https://a.tn,https://b.tn); a malformed value no longer stops the server.
+    cors_origins: Annotated[list[str], NoDecode] = ["http://localhost:3000", "http://127.0.0.1:3000"]
+
+    @field_validator("cors_origins", mode="before")
+    @classmethod
+    def read_cors_origins(cls, value: Any) -> Any:
+        if not isinstance(value, str):
+            return value
+        text = value.strip()
+        if text.startswith("["):
+            try:
+                return [str(item).strip() for item in json.loads(text) if str(item).strip()]
+            except ValueError:
+                text = text.strip("[]")
+        return [item.strip().strip("'\"").rstrip("/") for item in text.replace(",", " ").split() if item.strip().strip("'\"")]
 
     @field_validator("auth_secret_key")
     @classmethod
