@@ -110,7 +110,7 @@ def list_login_users(lieu: str = Query(default="", max_length=255), db: Session 
     return {"items": [str(name) for name in rows if str(name).strip()]}
 
 def _admin_email(db: Session) -> str:
-    """The predefined administrator's email (ADMIN_EMAIL, wj@assurances.tn)."""
+    """The predefined administrator's email (ADMIN_EMAIL, by default the one set in app/config.py)."""
     return settings.admin_email
 
 
