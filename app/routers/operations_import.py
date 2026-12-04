@@ -155,11 +155,15 @@ def _quittance(db: Session, line: Line) -> tuple[dict[str, Any] | None, str]:
 
 
 def _plan_payment(db: Session, group: dict[str, Any], used: dict[str, float]) -> dict[str, Any]:
-    """What to save for a règlement, or why it is not saved (every line of the pièce saved, or none). used: what the
-    règlements planned before in the file already pay on each quittance."""
-    if "loose" in group:
+    """What to save for a règlement of the file: every line is saved (only a line without date, client or amount is not).
+    A line is put on its quittance (found by police + échéance), even when it pays more than the quittance still owes
+    (the file is the old software's: the quittance is then settled); a line whose quittance is not found is kept as the
+    client's trop perçu (the placeholder quittance, as the app writes what a pièce pays over its quittances).
+    used: what the règlements planned before in the file already pay on each quittance."""
+    if "loose" in group:  # neither police nor pièce, and not the trop perçu of a pièce: its own règlement, a trop perçu
         index, line = group["loose"]
-        return {"ok": False, "results": [_result(line, index, "ignore", "Ni police ni pièce : ligne non rattachée (à saisir à la main).")]}
+        group = {"date": line.date_op, "client": _text(line.code_client)[:8], "piece": "", "lines": [(index, line)], "extra": [],
+                 "total": None, "date_cheq": line.date_cheq, "compte": _text(line.compte)[:15], "montant": _money(line.reglement)}
     lines, extra = group["lines"], group["extra"]
     every = lines + extra
     if not group["client"] or group["date"] is None:
@@ -170,34 +174,31 @@ def _plan_payment(db: Session, group: dict[str, Any], used: dict[str, float]) ->
     ), {"client": group["client"], "date": group["date"], "piece": group["piece"], "montant": group["montant"]}).scalar()
     if known is not None:
         return {"ok": False, "results": [_result(line, index, "existe", f"Déjà enregistré (règlement n° {known}).") for index, line in every]}
-    allocations, problems = [], {}
+    allocations, results = [], []
     mine: dict[str, float] = {}
     for index, line in lines:
-        quittance, why = _quittance(db, line)
-        if quittance is None:
-            problems[index] = why
-            continue
         montant = _money(line.reglement)
-        left = float(quittance["solde"]) - used.get(quittance["num_quittance"], 0) - mine.get(quittance["num_quittance"], 0)
         if montant <= 0:
-            problems[index] = "Montant du règlement manquant."
-        elif montant > left + TOLERANCE:
-            problems[index] = f"Quittance {quittance['num_quittance']} : reste à payer {left:.3f}, inférieur au règlement."
-        else:
-            mine[quittance["num_quittance"]] = mine.get(quittance["num_quittance"], 0) + montant
-            allocations.append((index, line, quittance["num_quittance"], montant))
-    paid = round(sum(item[3] for item in allocations), 3)
-    if not problems and group["montant"] + TOLERANCE < paid:
-        problems = {index: "Le total de la pièce est inférieur à ses lignes." for index, _ in lines}
-    if problems:
-        results = [_result(line, index, "ignore", problems.get(index) or "Une autre ligne de cette pièce n’est pas rattachée : pièce non enregistrée.")
-                   for index, line in every]
+            results.append(_result(line, index, "ignore", "Montant du règlement manquant."))
+            continue
+        quittance, why = _quittance(db, line) if _text(line.num_police) else (None, "")
+        if quittance is None:
+            results.append(_result(line, index, "nouveau", f"Trop perçu du client (sans quittance{' : ' + why if why else ''})"))
+            continue
+        number = quittance["num_quittance"]
+        left = float(quittance["solde"]) - used.get(number, 0) - mine.get(number, 0)
+        mine[number] = mine.get(number, 0) + montant
+        allocations.append((index, line, number, montant))
+        results.append(_result(line, index, "nouveau", f"Quittance {number}" + (f" (reste à payer {max(left, 0):.3f} dépassé)" if montant > left + TOLERANCE else "")))
+    results += [_result(line, index, "nouveau", "Trop perçu de la pièce") for index, line in extra]
+    lines_total = round(sum(_money(line.reglement) for _, line in every if _money(line.reglement) > 0), 3)
+    if lines_total <= 0:
         return {"ok": False, "results": results}
+    # the amount of the pièce: its Total in the file, never less than what its lines pay
+    group["montant"] = max(group["montant"] or 0, lines_total)
     for number, montant in mine.items():
         used[number] = used.get(number, 0) + montant
-    results = [_result(line, index, "nouveau", f"Quittance {quittance}") for index, line, quittance, _ in allocations]
-    results += [_result(line, index, "nouveau", "Trop perçu de la pièce") for index, line in extra]
-    return {"ok": True, "group": group, "allocations": allocations, "results": results}
+    return {"ok": True, "group": group, "allocations": allocations, "results": sorted(results, key=lambda result: result["index"])}
 
 
 def _save_payment(db: Session, plan: dict[str, Any], user: str) -> None:
@@ -221,8 +222,8 @@ def _save_payment(db: Session, plan: dict[str, Any], user: str) -> None:
     recu = db.execute(text('SELECT COALESCE(MAX("Num_Recu"), 0) FROM dbo."RDetRegCli"')).scalar()
     for _, _, quittance, montant in allocations:
         solde = db.execute(text('SELECT COALESCE(solde_quittance, 0) FROM dbo."TQuittance" WHERE TRIM(num_quittance) = :q FOR UPDATE'), {"q": quittance}).scalar() or 0
-        left = round(float(solde) - montant, 3)
-        left = 0.0 if abs(left) < TOLERANCE else left
+        left = max(round(float(solde) - montant, 3), 0.0)  # a quittance paid more than it owed is settled, not negative
+        left = 0.0 if left < TOLERANCE else left
         recu += 1
         db.execute(text(
             'INSERT INTO dbo."RDetRegCli" ("Num_Recu", "Num_reg_cli", "Num_quitance", "Ncpt", "Montant", "Validation", "Comptabiliser", '
