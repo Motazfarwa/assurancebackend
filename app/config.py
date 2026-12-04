@@ -75,6 +75,9 @@ class Settings(BaseSettings):
     admin_password: str = "123"
     # where the predefined administrator's login code is sent (override with ADMIN_EMAIL)
     admin_email: str = "wj@assurances.tn"
+    # Double authentication (code sent by email at the first connection of an account on a browser). Off for now: the login
+    # is the password only. To turn it on (production): set LOGIN_EMAIL_CODE=true on Render, or change False to True here.
+    login_email_code: bool = False
     auth_secret_key: str = Field(default_factory=lambda: secrets.token_urlsafe(48))
     # CORS_ORIGINS: the extra sites allowed to call the API, as a JSON list (["https://a.tn", "https://b.tn"]) or simply
     # separated by commas or spaces (https://a.tn,https://b.tn); a malformed value no longer stops the server.

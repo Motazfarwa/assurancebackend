@@ -121,7 +121,10 @@ def _user_row(db: Session, username: str) -> Any:
 
 
 def _second_step(db: Session, username: str, lieu: Any, email: str | None, device_token: str | None) -> dict[str, Any]:
-    """After the password: a trusted browser is signed in; any other gets a code by email first."""
+    """After the password: a trusted browser is signed in; any other gets a code by email first. With the email code turned
+    off (LOGIN_EMAIL_CODE, off for now) the password alone signs in."""
+    if not settings.login_email_code:
+        return _session_payload(username, lieu)
     trusted = login_security.trusted_user(db, device_token)
     if trusted is not None and trusted.casefold() == username.casefold():
         return {**_session_payload(username, lieu), "device_token": device_token}
