@@ -19,7 +19,7 @@ from datetime import date
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
@@ -48,6 +48,27 @@ class Line(BaseModel):
     compte: str = Field(default="", max_length=200)
     sin_rist: str = Field(default="", max_length=200)
     beneficiaire: str = Field(default="", max_length=200)
+
+    @model_validator(mode="before")
+    @classmethod
+    def from_file(cls, values: Any) -> Any:
+        """A line as the file gives it: an empty cell ('' / null) is no value, a number read in a text column (a client
+        code from Excel) is its text, an amount written « 1 049,840 » its number."""
+        if not isinstance(values, dict):
+            return values
+        out = dict(values)
+        for name, field in cls.model_fields.items():
+            value = out.get(name)
+            if field.annotation is str:
+                out[name] = "" if value is None else (str(int(value)) if isinstance(value, float) and value.is_integer() else str(value))
+            elif value is None or (isinstance(value, str) and not value.strip()):
+                out[name] = None
+            elif name in ("prime", "reglement", "total") and isinstance(value, str):
+                try:
+                    out[name] = float(value.replace(" ", "").replace(" ", "").replace(",", "."))
+                except ValueError:
+                    out[name] = None
+        return out
 
 
 class ExpenseKind(BaseModel):
