@@ -60,14 +60,20 @@ def _month(mois: str) -> tuple[date, date]:
     return first, date.fromordinal(last)
 
 
+def js_round(value: float) -> float:
+    """Rounded to the millime as the feuille de caisse does in the browser (Math.round: halves up), so the montant à
+    déclarer here is the one its Détails page shows."""
+    return math.floor(value * 1000 + 0.5) / 1000
+
+
 def _rs(value: float) -> float:
-    return round(value * RS_RATE, 3)
+    return js_round(value * RS_RATE)
 
 
 def a_declarer(commission: float, comm_ristourne: float) -> float:
     """The « Montant à déclarer » of a feuille de caisse (same formula as its Détails page)."""
     nette = commission + _rs(comm_ristourne) - comm_ristourne - _rs(commission)
-    return round(nette / (1 - RS_RATE), 3)
+    return js_round(nette / (1 - RS_RATE))
 
 
 def cut(value: float) -> float:
