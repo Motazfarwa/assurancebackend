@@ -300,6 +300,9 @@ CASH_VALIDATED_DDL = [
         date_saisie timestamp NOT NULL,
         PRIMARY KEY (code_compagnie, jour)
     )""",
+    # the agency account of the company and the cheque the feuille is paid with, given at the validation
+    'ALTER TABLE dbo."TFeuilleCaisseValide" ADD COLUMN IF NOT EXISTS code_banque varchar(15)',
+    'ALTER TABLE dbo."TFeuilleCaisseValide" ADD COLUMN IF NOT EXISTS num_cheque varchar(30)',
     # The ticks of the journal d'encaissement of a day (every line is ticked until it is unticked): kept so the journal
     # of that day shows the same choice when it is opened again, and used by "Valider" on the feuille of that day.
     """CREATE TABLE IF NOT EXISTS dbo."TJournalChoix" (
@@ -1567,6 +1570,29 @@ class ValiderFeuille(BaseModel):
     # The lines chosen in the journal d'encaissement / de dépense; null: every line still to declare.
     quittances: list[str] | None = Field(default=None, max_length=5000)
     depenses: list[int] | None = Field(default=None, max_length=5000)
+    # the agency bank account of the company (TBanque) and the N° of the cheque the feuille is paid with
+    code_banque: str = Field(min_length=1, max_length=15)
+    num_cheque: str = Field(min_length=1, max_length=30)
+
+
+COMPANY_ACCOUNTS_SQL = """
+SELECT TRIM(code_banque) AS code_banque, TRIM(nom_banque) AS nom_banque, TRIM(num_compte_b) AS num_compte
+FROM dbo."TBanque"
+WHERE TRIM(CAST("Code_Compagnie" AS text)) = :c AND NOT COALESCE("Archive", FALSE)
+ORDER BY (TRIM(COALESCE("Type_Dep", '')) = 'T') DESC, code_banque
+"""
+
+
+@router.get("/feuille/banques")
+def cash_sheet_accounts(compagnie: int, db: Session = Depends(get_db)) -> dict[str, Any]:
+    """The agency bank accounts of the company (not archived, technique first), offered when its feuille is validated."""
+    try:
+        rows = db.execute(text(COMPANY_ACCOUNTS_SQL), {"c": str(compagnie)}).mappings().all()
+    except SQLAlchemyError as exc:
+        raise _fail(exc) from exc
+    finally:
+        db.rollback()
+    return {"items": [_plain(row) for row in rows]}
 
 
 @router.post("/feuille/valider")
@@ -1577,6 +1603,16 @@ def validate_cash_sheet(payload: ValiderFeuille, user: dict[str, Any] = Depends(
     _ensure_validated(db)
     name = str(user.get("sub", ""))[:50]
     jour = payload.jour
+    code_banque, num_cheque = payload.code_banque.strip(), payload.num_cheque.strip()
+    if not code_banque or not num_cheque:
+        raise HTTPException(status_code=422, detail="Choisissez le compte bancaire et saisissez le N° du chèque.")
+    try:
+        accounts = {row["code_banque"] for row in db.execute(text(COMPANY_ACCOUNTS_SQL), {"c": str(payload.compagnie)}).mappings().all()}
+    except SQLAlchemyError as exc:
+        db.rollback()
+        raise _fail(exc) from exc
+    if code_banque not in accounts:
+        raise HTTPException(status_code=422, detail="Ce compte bancaire n'est pas un compte de cette compagnie.")
     try:
         db.execute(text("SELECT pg_advisory_xact_lock(hashtext('feuille:' || :c || ':' || :j))"), {"c": str(payload.compagnie), "j": jour.isoformat()})
         if _cash_validation(db, payload.compagnie, jour):
@@ -1611,11 +1647,13 @@ def validate_cash_sheet(payload: ValiderFeuille, user: dict[str, Any] = Depends(
         day_receipts = db.execute(text(CASH_RECEIPTS_SQL), sheet).mappings().all()
         day_expenses = db.execute(text(CASH_EXPENSES_SQL), sheet).mappings().all()
         db.execute(text(
-            'INSERT INTO dbo."TFeuilleCaisseValide" (code_compagnie, jour, quittances, encaissements, depenses, montant_depenses, utilisateur, date_saisie) '
-            "VALUES (:c, :j, :q, :e, :n, :m, :u, now() AT TIME ZONE 'Africa/Tunis')"
+            'INSERT INTO dbo."TFeuilleCaisseValide" (code_compagnie, jour, quittances, encaissements, depenses, montant_depenses, utilisateur, date_saisie, '
+            'code_banque, num_cheque) '
+            "VALUES (:c, :j, :q, :e, :n, :m, :u, now() AT TIME ZONE 'Africa/Tunis', :b, :ch)"
         ), {"c": payload.compagnie, "j": jour, "q": sum(int(row["quittances"] or 0) for row in day_receipts),
             "e": round(sum(float(row["primes"] or 0) for row in day_receipts), 3),
-            "n": len(day_expenses), "m": round(sum(float(row["montant"] or 0) for row in day_expenses), 3), "u": name})
+            "n": len(day_expenses), "m": round(sum(float(row["montant"] or 0) for row in day_expenses), 3), "u": name,
+            "b": code_banque, "ch": num_cheque})
         validation = _cash_validation(db, payload.compagnie, jour)
         db.commit()
     except SQLAlchemyError as exc:

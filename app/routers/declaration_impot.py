@@ -116,7 +116,8 @@ def _plain(row: Any) -> dict[str, Any]:
 
 @router.get("")
 def get_declaration(mois: str = Query(..., pattern=r"^\d{4}-\d{2}$"), _: dict[str, Any] = Depends(_admin), db: Session = Depends(get_db)) -> dict[str, Any]:
-    """The month's saved figures (null: not saved yet; the declarant of the latest month saved is given then), and the
+    """The month's saved figures (null: not saved yet; then `declarant` gives the déclarant and the salaires of the latest
+    month saved before, kept until they are modified), and the
     feuilles de caisse of the month with their montant à déclarer."""
     debut, fin = _month(mois)
     try:
@@ -124,7 +125,8 @@ def get_declaration(mois: str = Query(..., pattern=r"^\d{4}-\d{2}$"), _: dict[st
         db.commit()
         row = db.execute(text('SELECT * FROM dbo."TDeclarationImpot" WHERE mois = :m'), {"m": mois}).mappings().first()
         previous = None if row else db.execute(text(
-            'SELECT declarant, matricule_fiscal, adresse FROM dbo."TDeclarationImpot" WHERE mois < :m ORDER BY mois DESC LIMIT 1'),
+            'SELECT declarant, matricule_fiscal, adresse, salaire_brut, salaire_imposable, irpp, css FROM dbo."TDeclarationImpot" '
+            'WHERE mois < :m ORDER BY mois DESC LIMIT 1'),
             {"m": mois}).mappings().first()
         feuilles = _feuilles(db, debut, fin)
     except SQLAlchemyError as exc:
