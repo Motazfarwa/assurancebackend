@@ -81,31 +81,52 @@ def cut(value: float) -> float:
     return math.floor(round(value * 1000, 6)) / 1000
 
 
+def _derive(sql: str, pairs: list[tuple[str, str]]) -> str:
+    for old, new in pairs:
+        if sql.count(old) != 1:
+            raise RuntimeError(f"Requête de la feuille de caisse modifiée : « {old[:40]} » introuvable.")
+        sql = sql.replace(old, new)
+    return sql
+
+
+# The feuille de caisse queries of journaux.py for every company at once (one pass over the month instead of one per company).
+RECEIPTS_ALL_SQL = _derive(CASH_RECEIPTS_SQL, [
+    ("SELECT l.jour, COUNT(", "SELECT p.code_compagnie, l.jour, COUNT("),
+    ("WHERE p.code_compagnie = :compagnie\nGROUP BY l.jour ORDER BY l.jour", "GROUP BY p.code_compagnie, l.jour"),
+])
+EXPENSES_ALL_SQL = _derive(CASH_EXPENSES_SQL, [
+    ("    SELECT d.num_dep, TRIM(", "    SELECT p.code_compagnie, d.num_dep, TRIM("),
+    ("WHERE p.code_compagnie = :compagnie AND TRIM", "WHERE TRIM"),
+    ("SELECT d.num_dep, d.nature, d.jour", "SELECT d.code_compagnie, d.num_dep, d.nature, d.jour"),
+])
+
+
 def _feuilles(db: Session, debut: date, fin: date) -> list[dict[str, Any]]:
-    companies = db.execute(text(
+    companies = {int(row["code_compagnie"]): row["nom"] or f"Compagnie {row['code_compagnie']}" for row in db.execute(text(
         'SELECT code_compagnie, TRIM(nom_compagnie) AS nom FROM dbo."TCompagnie" '
-        "WHERE UPPER(TRIM(nom_compagnie)) <> ALL(:excluded) ORDER BY nom_compagnie"), {"excluded": EXCLUDED_COMPANIES}).mappings().all()
+        "WHERE UPPER(TRIM(COALESCE(nom_compagnie, ''))) <> ALL(:excluded)"), {"excluded": EXCLUDED_COMPANIES}).mappings().all()}
     db.execute(text(ADJUSTMENT_DDL))
     adjusted = {(int(row["code_compagnie"]), row["jour"]): row for row in db.execute(text(
         'SELECT * FROM dbo."TFeuilleCaisseAjust" WHERE jour BETWEEN :d AND :f'), {"d": debut, "f": fin}).mappings().all()}
     db.execute(text("SET LOCAL enable_nestloop = off"))  # as the feuille de caisse (planner issue on the legacy tables)
-    lines: list[dict[str, Any]] = []
-    for company in companies:
-        params = {"compagnie": company["code_compagnie"], "debut": debut, "fin": fin}
-        days: dict[date, dict[str, float]] = defaultdict(lambda: {"commission": 0.0, "comm_ristourne": 0.0})
-        for row in db.execute(text(CASH_RECEIPTS_SQL), params).mappings().all():
-            days[row["jour"]]["commission"] += float(row["commission"] or 0)
-        for row in db.execute(text(CASH_EXPENSES_SQL), params).mappings().all():
-            day = days[row["jour"]]
+    params = {"debut": debut, "fin": fin}
+    days: dict[tuple[int, date], dict[str, float]] = defaultdict(lambda: {"commission": 0.0, "comm_ristourne": 0.0})
+    for row in db.execute(text(RECEIPTS_ALL_SQL), params).mappings().all():
+        if row["code_compagnie"] is not None and int(row["code_compagnie"]) in companies:
+            days[(int(row["code_compagnie"]), row["jour"])]["commission"] += float(row["commission"] or 0)
+    for row in db.execute(text(EXPENSES_ALL_SQL), params).mappings().all():
+        if row["code_compagnie"] is not None and int(row["code_compagnie"]) in companies:
+            day = days[(int(row["code_compagnie"]), row["jour"])]
             if row["nature"] == "R":
                 day["comm_ristourne"] += float(row["d_com"] or 0)
-        for jour, day in sorted(days.items()):
-            montant = a_declarer(day["commission"], day["comm_ristourne"])
-            kept = adjusted.get((int(company["code_compagnie"]), jour))
-            # the amount kept on the feuille, while the feuille still computes the same one
-            if kept is not None and abs(float(kept["a_declarer_calcule"]) - montant) < 0.0005:
-                montant = float(kept["a_declarer"])
-            lines.append({"compagnie": company["nom"], "code_compagnie": company["code_compagnie"], "jour": jour.isoformat(), "montant": montant})
+    lines: list[dict[str, Any]] = []
+    for (code, jour), day in days.items():
+        montant = a_declarer(day["commission"], day["comm_ristourne"])
+        kept = adjusted.get((code, jour))
+        # the amount kept on the feuille, while the feuille still computes the same one
+        if kept is not None and abs(float(kept["a_declarer_calcule"]) - montant) < 0.0005:
+            montant = float(kept["a_declarer"])
+        lines.append({"compagnie": companies[code], "code_compagnie": code, "jour": jour.isoformat(), "montant": montant})
     lines.sort(key=lambda line: (line["jour"], line["compagnie"]))
     return lines
 
