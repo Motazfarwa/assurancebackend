@@ -19,6 +19,8 @@ class PoliceCreate(BaseModel):
     echeance: Optional[str] = None
 
     duree: Optional[int] = None
+    # the unit of the durée, as the legacy software (TPolice.Unite): A années, M mois, J jours
+    unite: Optional[str] = Field(default=None, pattern=r"^[AMJ]$")
     etat: Optional[str] = None
     date_mvt: Optional[datetime] = None
     date_creation: Optional[datetime] = None

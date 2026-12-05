@@ -26,6 +26,7 @@ class PoliceUpdate(BaseModel):
     expiration: datetime | None = None
     echeance: str | None = None
     duree: int | None = None
+    unite: str | None = Field(default=None, pattern=r"^[AMJ]$")  # of the durée: A années, M mois, J jours
     etat: str | None = None
     risque: str | None = None
     num_imat: str | None = None
@@ -50,7 +51,7 @@ class PoliceUpdate(BaseModel):
 
 
 # API field -> TPolice column (mixed case, or an O/N flag).
-POLICE_COLUMNS = {"heure_effet": "Heure_Effet", "date_mvt": "Date_Mvt", "renouvelable": "Renouv_An", "participation": "Participation",
+POLICE_COLUMNS = {"unite": "Unite", "heure_effet": "Heure_Effet", "date_mvt": "Date_Mvt", "renouvelable": "Renouv_An", "participation": "Participation",
                   "tous_risque": "TousRisque", "hors_taxe": "HorsTaxe", "garantie": "Garantie", "franchise": "Franchise"}
 POLICE_FLAGS = {"renouvelable", "participation", "tous_risque", "hors_taxe"}
 
