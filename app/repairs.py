@@ -3,6 +3,7 @@ import logging
 
 from sqlalchemy import text
 
+from app.config import settings
 from app.database import SessionLocal
 
 logger = logging.getLogger(__name__)
@@ -17,7 +18,30 @@ STALE_CONTACT = """
 """
 
 
+# Every user works for the Tunis agency (the login has no Agence choice any more): each start of the API, so after every
+# deployment, every user's lieu is set to Tunis, whatever it was (null, Hammamet...).
+USERS_LIEU = "Tunis"
+
+
+def _users_lieu() -> None:
+    db = SessionLocal()
+    try:
+        fixed = db.execute(
+            text(f'UPDATE "{settings.db_schema}"."{settings.db_user_table}" SET lieu = :lieu WHERE lieu IS DISTINCT FROM :lieu'),
+            {"lieu": USERS_LIEU},
+        ).rowcount
+        db.commit()
+        if fixed:
+            logger.warning("Lieu de %s utilisateur(s) mis à %s.", fixed, USERS_LIEU)
+    except Exception:  # noqa: BLE001 - a repair must never stop the API from starting
+        db.rollback()
+        logger.exception("Lieu des utilisateurs non mis à jour.")
+    finally:
+        db.close()
+
+
 def run_repairs() -> None:
+    _users_lieu()
     db = SessionLocal()
     try:
         fixed = db.execute(text(STALE_CONTACT)).rowcount
