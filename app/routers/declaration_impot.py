@@ -1,0 +1,180 @@
+"""Module « Déclaration mensuelle d'impôt » (administrator): the agency's monthly tax return, as the paper one.
+
+- R/S salaire: salaire brut, salaire imposable, IRPP and the Contribution Sociale de Solidarité, typed each month (the
+  app has no payroll).
+- TFP (2 %) and FOPROLOS (1 %) of the salaire brut, TCL (0.2 %) of the chiffre d'affaires: computed (cut to the millime).
+- Chiffre d'affaires: one line per feuille de caisse of the month (a company and a day where something was comptabilisé),
+  its « Montant à déclarer » as the feuille de caisse computes it (the net commission before its RS), or the amount kept
+  by the user on the feuille (± 1 DT, dbo."TFeuilleCaisseAjust"). The lines may be corrected and saved with the month.
+
+dbo."TDeclarationImpot" (app table, not in the old software, untouched by the .BAK syncs) keeps one row per month.
+"""
+import json
+import math
+from collections import defaultdict
+from datetime import date
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel, Field
+from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
+
+from app.auth import require_current_user
+from app.database import get_db
+from app.routers.access import is_admin
+from app.routers.journaux import ADJUSTMENT_DDL, CASH_EXPENSES_SQL, CASH_RECEIPTS_SQL, EXCLUDED_COMPANIES
+
+router = APIRouter(prefix="/api/declaration-impot", tags=["Déclaration mensuelle d'impôt"])
+
+RS_RATE = 0.1  # as the feuille de caisse
+TABLE_DDL = """
+CREATE TABLE IF NOT EXISTS dbo."TDeclarationImpot" (
+    mois char(7) PRIMARY KEY,
+    declarant varchar(100), matricule_fiscal varchar(50), adresse varchar(200),
+    salaire_brut numeric(14, 3) NOT NULL DEFAULT 0, salaire_imposable numeric(14, 3) NOT NULL DEFAULT 0,
+    irpp numeric(14, 3) NOT NULL DEFAULT 0, css numeric(14, 3) NOT NULL DEFAULT 0,
+    lignes jsonb,
+    update_user varchar(50), update_date timestamp NOT NULL DEFAULT now()
+)
+"""
+
+
+def _admin(user: dict[str, Any] = Depends(require_current_user)) -> dict[str, Any]:
+    if not is_admin(user):
+        raise HTTPException(status_code=403, detail="La déclaration mensuelle d'impôt est réservée à l'administrateur.")
+    return user
+
+
+def _fail(exc: SQLAlchemyError) -> HTTPException:
+    return HTTPException(status_code=503, detail=f"Base de données indisponible : {exc.__class__.__name__}.")
+
+
+def _month(mois: str) -> tuple[date, date]:
+    year, month = (int(part) for part in mois.split("-"))
+    if not 1 <= month <= 12:
+        raise HTTPException(status_code=422, detail="Mois invalide.")
+    first = date(year, month, 1)
+    last = date(year + month // 12, month % 12 + 1, 1).toordinal() - 1
+    return first, date.fromordinal(last)
+
+
+def _rs(value: float) -> float:
+    return round(value * RS_RATE, 3)
+
+
+def a_declarer(commission: float, comm_ristourne: float) -> float:
+    """The « Montant à déclarer » of a feuille de caisse (same formula as its Détails page)."""
+    nette = commission + _rs(comm_ristourne) - comm_ristourne - _rs(commission)
+    return round(nette / (1 - RS_RATE), 3)
+
+
+def cut(value: float) -> float:
+    """A tax cut to the millime, as the paper return (4 954,464 × 1 % = 49,544)."""
+    return math.floor(round(value * 1000, 6)) / 1000
+
+
+def _feuilles(db: Session, debut: date, fin: date) -> list[dict[str, Any]]:
+    companies = db.execute(text(
+        'SELECT code_compagnie, TRIM(nom_compagnie) AS nom FROM dbo."TCompagnie" '
+        "WHERE UPPER(TRIM(nom_compagnie)) <> ALL(:excluded) ORDER BY nom_compagnie"), {"excluded": EXCLUDED_COMPANIES}).mappings().all()
+    db.execute(text(ADJUSTMENT_DDL))
+    adjusted = {(int(row["code_compagnie"]), row["jour"]): row for row in db.execute(text(
+        'SELECT * FROM dbo."TFeuilleCaisseAjust" WHERE jour BETWEEN :d AND :f'), {"d": debut, "f": fin}).mappings().all()}
+    db.execute(text("SET LOCAL enable_nestloop = off"))  # as the feuille de caisse (planner issue on the legacy tables)
+    lines: list[dict[str, Any]] = []
+    for company in companies:
+        params = {"compagnie": company["code_compagnie"], "debut": debut, "fin": fin}
+        days: dict[date, dict[str, float]] = defaultdict(lambda: {"commission": 0.0, "comm_ristourne": 0.0})
+        for row in db.execute(text(CASH_RECEIPTS_SQL), params).mappings().all():
+            days[row["jour"]]["commission"] += float(row["commission"] or 0)
+        for row in db.execute(text(CASH_EXPENSES_SQL), params).mappings().all():
+            day = days[row["jour"]]
+            if row["nature"] == "R":
+                day["comm_ristourne"] += float(row["d_com"] or 0)
+        for jour, day in sorted(days.items()):
+            montant = a_declarer(day["commission"], day["comm_ristourne"])
+            kept = adjusted.get((int(company["code_compagnie"]), jour))
+            # the amount kept on the feuille, while the feuille still computes the same one
+            if kept is not None and abs(float(kept["a_declarer_calcule"]) - montant) < 0.0005:
+                montant = float(kept["a_declarer"])
+            lines.append({"compagnie": company["nom"], "code_compagnie": company["code_compagnie"], "jour": jour.isoformat(), "montant": montant})
+    lines.sort(key=lambda line: (line["jour"], line["compagnie"]))
+    return lines
+
+
+def _plain(row: Any) -> dict[str, Any]:
+    out = dict(row)
+    for key, value in out.items():
+        if value.__class__.__name__ == "Decimal":
+            out[key] = float(value)
+        elif isinstance(value, str):
+            out[key] = value.strip()
+    return out
+
+
+@router.get("")
+def get_declaration(mois: str = Query(..., pattern=r"^\d{4}-\d{2}$"), _: dict[str, Any] = Depends(_admin), db: Session = Depends(get_db)) -> dict[str, Any]:
+    """The month's saved figures (null: not saved yet; the declarant of the latest month saved is given then), and the
+    feuilles de caisse of the month with their montant à déclarer."""
+    debut, fin = _month(mois)
+    try:
+        db.execute(text(TABLE_DDL))
+        db.commit()
+        row = db.execute(text('SELECT * FROM dbo."TDeclarationImpot" WHERE mois = :m'), {"m": mois}).mappings().first()
+        previous = None if row else db.execute(text(
+            'SELECT declarant, matricule_fiscal, adresse FROM dbo."TDeclarationImpot" WHERE mois < :m ORDER BY mois DESC LIMIT 1'),
+            {"m": mois}).mappings().first()
+        feuilles = _feuilles(db, debut, fin)
+    except SQLAlchemyError as exc:
+        db.rollback()
+        raise _fail(exc) from exc
+    finally:
+        db.rollback()
+    saved = _plain(row) if row else None
+    if saved and saved.get("update_date"):
+        saved["update_date"] = saved["update_date"].isoformat(timespec="minutes")
+    return {"mois": mois, "declaration": saved, "declarant": _plain(previous) if previous else None, "feuilles": feuilles}
+
+
+class Ligne(BaseModel):
+    libelle: str = Field(min_length=1, max_length=150)
+    montant: float
+
+
+class DeclarationIn(BaseModel):
+    mois: str = Field(pattern=r"^\d{4}-\d{2}$")
+    declarant: str | None = Field(default=None, max_length=100)
+    matricule_fiscal: str | None = Field(default=None, max_length=50)
+    adresse: str | None = Field(default=None, max_length=200)
+    salaire_brut: float = Field(ge=0)
+    salaire_imposable: float = Field(ge=0)
+    irpp: float = Field(ge=0)
+    css: float = Field(ge=0)
+    # the chiffre d'affaires lines as corrected by the user; null: the feuilles de caisse of the month
+    lignes: list[Ligne] | None = Field(default=None, max_length=500)
+
+
+@router.put("")
+def save_declaration(payload: DeclarationIn, user: dict[str, Any] = Depends(_admin), db: Session = Depends(get_db)) -> dict[str, Any]:
+    _month(payload.mois)
+    values = {
+        "m": payload.mois, "d": (payload.declarant or "").strip() or None, "mf": (payload.matricule_fiscal or "").strip() or None,
+        "a": (payload.adresse or "").strip() or None, "sb": round(payload.salaire_brut, 3), "si": round(payload.salaire_imposable, 3),
+        "i": round(payload.irpp, 3), "c": round(payload.css, 3), "u": str(user.get("sub", ""))[:50],
+        "l": None if payload.lignes is None else json.dumps([{"libelle": line.libelle.strip(), "montant": round(line.montant, 3)} for line in payload.lignes]),
+    }
+    try:
+        db.execute(text(TABLE_DDL))
+        db.execute(text(
+            'INSERT INTO dbo."TDeclarationImpot" (mois, declarant, matricule_fiscal, adresse, salaire_brut, salaire_imposable, irpp, css, lignes, update_user, update_date) '
+            "VALUES (:m, :d, :mf, :a, :sb, :si, :i, :c, CAST(:l AS jsonb), :u, now() AT TIME ZONE 'Africa/Tunis') "
+            "ON CONFLICT (mois) DO UPDATE SET declarant = EXCLUDED.declarant, matricule_fiscal = EXCLUDED.matricule_fiscal, adresse = EXCLUDED.adresse, "
+            "salaire_brut = EXCLUDED.salaire_brut, salaire_imposable = EXCLUDED.salaire_imposable, irpp = EXCLUDED.irpp, css = EXCLUDED.css, "
+            "lignes = EXCLUDED.lignes, update_user = EXCLUDED.update_user, update_date = EXCLUDED.update_date"), values)
+        db.commit()
+    except SQLAlchemyError as exc:
+        db.rollback()
+        raise _fail(exc) from exc
+    return {"mois": payload.mois, "enregistre": True}
