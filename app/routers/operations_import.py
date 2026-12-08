@@ -14,6 +14,7 @@ Two steps: `apply` false only says what would be saved (nothing written), true s
 already in the database (same client, pièce, date and amount) is never saved twice. The next .BAK sync replaces these
 tables with the old software's rows, which hold the same operations.
 """
+import re
 from collections import OrderedDict
 from datetime import date
 from typing import Any, Literal
@@ -136,15 +137,31 @@ def _payments(items: list[tuple[int, Line]]) -> list[dict[str, Any]]:
     return list(groups.values()) + unmatched
 
 
+POLICE_KEY_SQL = "LTRIM(UPPER(regexp_replace(num_int, '[^0-9A-Za-z]', '', 'g')), '0')"
+
+
+def _police_key(police: str) -> str:
+    """A N° police without separators nor leading zeros, to compare the file's number with the base's."""
+    return re.sub(r"[^0-9A-Za-z]", "", police).upper().lstrip("0")
+
+
 def _quittance(db: Session, line: Line) -> tuple[dict[str, Any] | None, str]:
     """The quittance a line pays: its police and échéance (and its prime if several match)."""
     police = _text(line.num_police)
     if not police or line.echeance is None:
         return None, "N° police ou échéance manquant : quittance introuvable."
-    rows = db.execute(text(
-        'SELECT TRIM(num_quittance) AS num_quittance, montant_quittance, COALESCE(solde_quittance, 0) AS solde FROM dbo."TQuittance" '
-        "WHERE TRIM(num_int) = :police AND echeance::date = :echeance"
-    ), {"police": police, "echeance": line.echeance}).mappings().all()
+    select = 'SELECT TRIM(num_quittance) AS num_quittance, montant_quittance, COALESCE(solde_quittance, 0) AS solde FROM dbo."TQuittance" '
+    rows = db.execute(text(select + "WHERE TRIM(num_int) = :police AND echeance::date = :echeance"),
+                      {"police": police, "echeance": line.echeance}).mappings().all()
+    key = _police_key(police)
+    if not rows and key and _text(line.code_client):
+        # the number as the file writes it: without the zero its branch code starts with (GAT 011201926720 read as a
+        # number: 11201926720), with separators (011/201926720) or without the branch code (201926720); looked for among
+        # the client's quittances only
+        rows = db.execute(text(
+            select + "WHERE TRIM(code_client) = :client AND echeance::date = :echeance AND ("
+            f"{POLICE_KEY_SQL} = :key OR (length(:key) >= 6 AND {POLICE_KEY_SQL} LIKE '%' || :key))"
+        ), {"client": _text(line.code_client)[:8], "echeance": line.echeance, "key": key}).mappings().all()
     if len(rows) > 1 and line.prime is not None:
         rows = [row for row in rows if abs(float(row["montant_quittance"] or 0) - _money(line.prime)) < TOLERANCE] or rows
     if not rows:

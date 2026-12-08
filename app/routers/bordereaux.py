@@ -782,7 +782,8 @@ def quittances(
     statement = text(
         'SELECT TRIM(q.num_int) AS num_police, TRIM(q.code_client) AS code_client, TRIM(c.nom_client) AS nom_client, q.echeance, '
         'TRIM(q.num_quittance) AS num_quittance, ROUND((COALESCE(q.prime_net, 0) + COALESCE(q.frais_quit, 0))::numeric, 3) AS prime_net, '
-        'q.commission, q.prime_total '
+        # ristourne: a quittance of type R (the filter Prime / Ristourne / Tous of Réception comptant)
+        "q.commission, q.prime_total, TRIM(COALESCE(q.type_quittance, '')) = 'R' AS ristourne "
         'FROM dbo."TQuittance" q LEFT JOIN dbo."TPolice" p ON TRIM(p.num_int) = TRIM(q.num_int) '
         'LEFT JOIN dbo."TClient" c ON TRIM(c.code_client) = TRIM(q.code_client) '
         f"WHERE {' AND '.join(conditions)} ORDER BY q.echeance, TRIM(q.num_quittance) LIMIT 5000"
