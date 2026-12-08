@@ -1,4 +1,4 @@
-"""Module « Déclaration mensuelle d'impôt » (administrator): the agency's monthly tax return, as the paper one.
+"""Module « Déclaration mensuelle d'impôt » (a module as the others, for the users who have it): the agency's monthly tax return, as the paper one.
 
 - R/S salaire: salaire brut, salaire imposable, IRPP and the Contribution Sociale de Solidarité, typed each month (the
   app has no payroll).
@@ -23,7 +23,6 @@ from sqlalchemy.orm import Session
 
 from app.auth import require_current_user
 from app.database import get_db
-from app.routers.access import is_admin
 from app.routers.journaux import ADJUSTMENT_DDL, CASH_EXPENSES_SQL, CASH_RECEIPTS_SQL, EXCLUDED_COMPANIES
 
 router = APIRouter(prefix="/api/declaration-impot", tags=["Déclaration mensuelle d'impôt"])
@@ -39,12 +38,6 @@ CREATE TABLE IF NOT EXISTS dbo."TDeclarationImpot" (
     update_user varchar(50), update_date timestamp NOT NULL DEFAULT now()
 )
 """
-
-
-def _admin(user: dict[str, Any] = Depends(require_current_user)) -> dict[str, Any]:
-    if not is_admin(user):
-        raise HTTPException(status_code=403, detail="La déclaration mensuelle d'impôt est réservée à l'administrateur.")
-    return user
 
 
 def _fail(exc: SQLAlchemyError) -> HTTPException:
@@ -142,7 +135,7 @@ def _plain(row: Any) -> dict[str, Any]:
 
 
 @router.get("")
-def get_declaration(mois: str = Query(..., pattern=r"^\d{4}-\d{2}$"), _: dict[str, Any] = Depends(_admin), db: Session = Depends(get_db)) -> dict[str, Any]:
+def get_declaration(mois: str = Query(..., pattern=r"^\d{4}-\d{2}$"), _: dict[str, Any] = Depends(require_current_user), db: Session = Depends(get_db)) -> dict[str, Any]:
     """The month's saved figures (null: not saved yet; then `declarant` gives the déclarant and the salaires of the latest
     month saved before, kept until they are modified), and the
     feuilles de caisse of the month with their montant à déclarer."""
@@ -186,7 +179,7 @@ class DeclarationIn(BaseModel):
 
 
 @router.put("")
-def save_declaration(payload: DeclarationIn, user: dict[str, Any] = Depends(_admin), db: Session = Depends(get_db)) -> dict[str, Any]:
+def save_declaration(payload: DeclarationIn, user: dict[str, Any] = Depends(require_current_user), db: Session = Depends(get_db)) -> dict[str, Any]:
     _month(payload.mois)
     values = {
         "m": payload.mois, "d": (payload.declarant or "").strip() or None, "mf": (payload.matricule_fiscal or "").strip() or None,

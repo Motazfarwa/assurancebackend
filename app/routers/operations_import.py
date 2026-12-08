@@ -96,7 +96,8 @@ def _money(value: float | None) -> float:
 
 
 def _result(line: Line, index: int, status: str, detail: str = "") -> dict[str, Any]:
-    # status: nouveau (saved / to save), existe (already in the database), ignore (not saved, detail says why)
+    # status: nouveau (saved / to save), existe (already in the database), ignore (not saved, detail says why),
+    # corrige (already saved as a trop perçu, now put on its quittance)
     return {"index": index, "ope": line.ope, "code_client": line.code_client, "nom_client": line.nom_client,
             "num_cheq": line.num_cheq, "montant": _money(line.reglement), "statut": status, "detail": detail}
 
@@ -189,8 +190,12 @@ def _plan_payment(db: Session, group: dict[str, Any], used: dict[str, float]) ->
         'SELECT num_reg_cli FROM dbo."TRegCli" WHERE TRIM(code_client) = :client AND date_reg_cli::date = :date '
         "AND TRIM(COALESCE(num_piece, '')) = :piece AND ABS(mont_reg_cli - :montant) < 0.001 LIMIT 1"
     ), {"client": group["client"], "date": group["date"], "piece": group["piece"], "montant": group["montant"]}).scalar()
-    if known is not None:
-        return {"ok": False, "results": [_result(line, index, "existe", f"Déjà enregistré (règlement n° {known}).") for index, line in every]}
+    already = {"ok": False, "results": [_result(line, index, "existe", f"Déjà enregistré (règlement n° {known}).") for index, line in every]}
+    # already saved, wholly as a trop perçu (its quittance was not found then, e.g. a N° police written without its
+    # branch code) and not comptabilisé: importing the file again puts it on its quittance, when it is found now
+    repair = known is not None and _only_overpaid(db, known)
+    if known is not None and not repair:
+        return already
     allocations, results = [], []
     mine: dict[str, float] = {}
     for index, line in lines:
@@ -206,8 +211,11 @@ def _plan_payment(db: Session, group: dict[str, Any], used: dict[str, float]) ->
         left = float(quittance["solde"]) - used.get(number, 0) - mine.get(number, 0)
         mine[number] = mine.get(number, 0) + montant
         allocations.append((index, line, number, montant))
-        results.append(_result(line, index, "nouveau", f"Quittance {number}" + (f" (reste à payer {max(left, 0):.3f} dépassé)" if montant > left + TOLERANCE else "")))
+        results.append(_result(line, index, "corrige" if repair else "nouveau", f"Quittance {number}" + (f" (reste à payer {max(left, 0):.3f} dépassé)" if montant > left + TOLERANCE else "")
+                               + (f" : règlement n° {known} corrigé (N° police retrouvé)" if repair else "")))
     results += [_result(line, index, "nouveau", "Trop perçu de la pièce") for index, line in extra]
+    if repair and not allocations:
+        return already
     lines_total = round(sum(_money(line.reglement) for _, line in every if _money(line.reglement) > 0), 3)
     if lines_total <= 0:
         return {"ok": False, "results": results}
@@ -215,20 +223,38 @@ def _plan_payment(db: Session, group: dict[str, Any], used: dict[str, float]) ->
     group["montant"] = max(group["montant"] or 0, lines_total)
     for number, montant in mine.items():
         used[number] = used.get(number, 0) + montant
-    return {"ok": True, "group": group, "allocations": allocations, "results": sorted(results, key=lambda result: result["index"])}
+    if repair:
+        # the lines still without quittance stay as they were (already saved)
+        results = [result if result["statut"] == "corrige" else {**result, "statut": "existe", "detail": f"Déjà enregistré (règlement n° {known})."} for result in results]
+        group["montant"] = float(db.execute(text('SELECT mont_reg_cli FROM dbo."TRegCli" WHERE num_reg_cli = :n'), {"n": known}).scalar() or 0)
+    return {"ok": True, "group": group, "allocations": allocations, "repair": known if repair else None,
+            "results": sorted(results, key=lambda result: result["index"])}
+
+
+def _only_overpaid(db: Session, numero: int) -> bool:
+    """A règlement whose lines are all the trop perçu placeholder, none comptabilisée nor validée."""
+    rows = db.execute(text(
+        'SELECT TRIM("Num_quitance") AS quittance, COALESCE(TRIM("Comptabiliser"), \'N\') AS compta, COALESCE(TRIM("Validation"), \'N\') AS valide '
+        'FROM dbo."RDetRegCli" WHERE "Num_reg_cli" = :n'), {"n": numero}).mappings().all()
+    return bool(rows) and all(row["quittance"] == OVERPAID_RECEIPT and row["compta"] != "O" and row["valide"] != "O" for row in rows)
 
 
 def _save_payment(db: Session, plan: dict[str, Any], user: str) -> None:
     group, allocations = plan["group"], plan["allocations"]
+    repair = plan.get("repair")
     db.execute(text("SELECT pg_advisory_xact_lock(hashtext('dbo.TRegCli.num_reg_cli'))"))
-    numero = db.execute(text('SELECT COALESCE(MAX(num_reg_cli), 0) + 1 FROM dbo."TRegCli"')).scalar()
+    numero = repair if repair is not None else db.execute(text('SELECT COALESCE(MAX(num_reg_cli), 0) + 1 FROM dbo."TRegCli"')).scalar()
     values = {"numero": numero, "date": group["date"], "client": group["client"], "piece": group["piece"], "montant": group["montant"],
               "compte": group["compte"] or None, "user": user[:20], "typ": "C" if group["piece"] else "R",
               "date_cheq": group["date_cheq"] or group["date"]}
-    db.execute(text(
-        'INSERT INTO dbo."TRegCli" (num_reg_cli, date_reg_cli, code_client, type_reg_cli, num_piece, mont_reg_cli, code_banque, "Fectif", "Create_User", "Create_Date") '
-        "VALUES (:numero, :date, :client, :typ, :piece, :montant, :compte, 'N', :user, now())"
-    ), values)
+    if repair is not None:
+        # the règlement stays; its trop perçu line is replaced by the lines of its quittances (and what is left over)
+        db.execute(text('DELETE FROM dbo."RDetRegCli" WHERE "Num_reg_cli" = :numero AND TRIM("Num_quitance") = :overpaid'), {**values, "overpaid": OVERPAID_RECEIPT})
+    else:
+        db.execute(text(
+            'INSERT INTO dbo."TRegCli" (num_reg_cli, date_reg_cli, code_client, type_reg_cli, num_piece, mont_reg_cli, code_banque, "Fectif", "Create_User", "Create_Date") '
+            "VALUES (:numero, :date, :client, :typ, :piece, :montant, :compte, 'N', :user, now())"
+        ), values)
     # the pièce, for the date of the chèque the état shows (TPiece.datep), unless it is already there
     if group["piece"] and db.execute(text('SELECT 1 FROM dbo."TPiece" WHERE TRIM(nump) = :piece AND TRIM(code_client) = :client LIMIT 1'), values).first() is None:
         db.execute(text(
@@ -381,5 +407,5 @@ def import_operations(payload: ImportIn, user: dict[str, Any] = Depends(require_
         db.rollback()
         raise HTTPException(status_code=503, detail="Impossible d’enregistrer les lignes importées. Rien n’a été enregistré.") from exc
     count = lambda status: sum(1 for result in results if result["statut"] == status)  # noqa: E731
-    return {"lignes": results, "nouveau": count("nouveau"), "existe": count("existe"), "ignore": count("ignore"),
+    return {"lignes": results, "nouveau": count("nouveau"), "existe": count("existe"), "ignore": count("ignore"), "corrige": count("corrige"),
             "enregistre": payload.apply, "operations": saved}
