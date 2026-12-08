@@ -31,6 +31,8 @@ MODES = {"C": "Chèque", "V": "Virement", "E": "Espèces", "T": "Traite", "B": "
 HIDDEN_TYPES = {"RCOMM STAR M. JEMMALI", "RCOMM BIAT ASSUR M. JEMMALI", "RCOMM MAE W. JEMMALI"}
 # Types left out of the état des frais généraux (and no longer entered): « Entrées diverses ».
 HIDDEN_ETAT_CODES = ["E01"]
+# E01 is offered again when a recette is entered, under the name the agency gives it.
+TYPE_LABELS = {"E01": "Recettes diverses"}
 
 
 def _label_key(label: Any) -> str:
@@ -85,8 +87,8 @@ def options(db: Session = Depends(get_db)) -> dict[str, Any]:
     except SQLAlchemyError as exc:
         raise _fail(exc) from exc
     return {
-        "natures": [{"code": code, "libelle": label, "types": [dict(t) for t in types if t["nature"] == code and _label_key(t["libelle"]) not in HIDDEN_TYPES
-                                                                   and t["code_type"] not in HIDDEN_ETAT_CODES]}
+        "natures": [{"code": code, "libelle": label, "types": [{**dict(t), "libelle": TYPE_LABELS.get(t["code_type"], t["libelle"])} for t in types
+                                                                   if t["nature"] == code and _label_key(t["libelle"]) not in HIDDEN_TYPES]}
                     for code, label in NATURES.items()],
         "modes": [{"code": code, "libelle": label} for code, label in MODES.items()],
         "banques": [dict(row) for row in banks],

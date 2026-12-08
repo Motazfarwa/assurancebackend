@@ -156,6 +156,48 @@ def memoire_pdf(client: dict[str, Any], rows: list[dict[str, Any]]) -> bytes:
     return pdf.output()
 
 
+# The mémoires sent (app table, created when the first one is sent): the Etat des impayés shows when each client last
+# received its mémoire.
+ENVOIS_DDL = """
+CREATE TABLE IF NOT EXISTS dbo."TMemoireEnvoi" (
+    id serial PRIMARY KEY, code_client varchar(8) NOT NULL, canal varchar(10) NOT NULL, destinataire varchar(200),
+    utilisateur varchar(60), date_envoi timestamptz NOT NULL DEFAULT now()
+)
+"""
+
+
+def _record_send(db: Session, code: str, canal: str, to: str, user: dict[str, Any]) -> str | None:
+    """Notes the mémoire sent; returns its date. A failure here never undoes the sending."""
+    try:
+        db.execute(text(ENVOIS_DDL))
+        sent = db.execute(
+            text('INSERT INTO dbo."TMemoireEnvoi" (code_client, canal, destinataire, utilisateur) VALUES (:c, :k, :d, :u) RETURNING date_envoi'),
+            {"c": code[:8], "k": canal, "d": to[:200], "u": str(user.get("sub") or "")[:60]},
+        ).scalar()
+        db.commit()
+        return sent.isoformat() if sent else None
+    except Exception as exc:  # noqa: BLE001
+        db.rollback()
+        logger.warning("mémoire %s: sending not recorded: %s", code, exc)
+        return None
+
+
+@router.get("/envois")
+def last_sendings(canal: str = Query(pattern="^(email|whatsapp)$"), db: Session = Depends(get_db)) -> dict[str, Any]:
+    """The date each client was last sent its mémoire by this canal: { code_client: date }."""
+    try:
+        if not db.execute(text("SELECT to_regclass('dbo.\"TMemoireEnvoi\"')")).scalar():
+            return {"envois": {}}
+        rows = db.execute(
+            text('SELECT TRIM(code_client) AS code, MAX(date_envoi) AS dernier FROM dbo."TMemoireEnvoi" WHERE canal = :k GROUP BY TRIM(code_client)'),
+            {"k": canal},
+        ).all()
+    except Exception as exc:  # noqa: BLE001
+        db.rollback()
+        raise HTTPException(status_code=503, detail=f"Base de données indisponible : {str(getattr(exc, 'orig', exc))[:200]}") from exc
+    return {"envois": {row[0]: row[1].isoformat() for row in rows}}
+
+
 def _file_name(code: str) -> str:
     return f"memoire_reglement_{code}_{date.today():%Y%m%d}.pdf"
 
@@ -289,7 +331,8 @@ def send_memoire(code_client: str, payload: Envoi, user: dict[str, Any] = Depend
         except Exception as exc:  # noqa: BLE001 - the reason is shown to the user
             logger.warning("mémoire %s: email to %s failed: %s", code, to, exc)
             raise HTTPException(status_code=502, detail=f"L’email n’a pas pu être envoyé : {exc}") from exc
-        return {"canal": "email", "destinataire": to, "envoye": True, "fichier": name, "agence": AGENCES[agence]["nom"]}
+        return {"canal": "email", "destinataire": to, "envoye": True, "fichier": name, "agence": AGENCES[agence]["nom"],
+                "date_envoi": _record_send(db, code, "email", to, user)}
     number = whatsapp_number(to)
     if len(number) < 10:
         raise HTTPException(status_code=422, detail="Numéro WhatsApp invalide.")
@@ -300,7 +343,8 @@ def send_memoire(code_client: str, payload: Envoi, user: dict[str, Any] = Depend
     if robot.configured():
         try:
             robot.send_document(number, pdf, name, payload.message)
-            return {"canal": "whatsapp", "destinataire": number, "envoye": True, "fichier": name, "agence": AGENCES[agence]["nom"]}
+            return {"canal": "whatsapp", "destinataire": number, "envoye": True, "fichier": name, "agence": AGENCES[agence]["nom"],
+                    "date_envoi": _record_send(db, code, "whatsapp", number, user)}
         except Exception as exc:  # noqa: BLE001 - the share fallback below is offered, with the reason
             logger.warning("mémoire %s: WhatsApp robot to %s failed: %s", code, number, exc)
             robot_problem = f"Envoi direct impossible : {exc}"
@@ -310,7 +354,7 @@ def send_memoire(code_client: str, payload: Envoi, user: dict[str, Any] = Depend
         except Exception as exc:  # noqa: BLE001
             logger.warning("mémoire %s: WhatsApp to %s failed: %s", code, number, exc)
             raise HTTPException(status_code=502, detail=f"Le message WhatsApp n’a pas pu être envoyé : {exc}") from exc
-        return {"canal": "whatsapp", "destinataire": number, "envoye": True, "fichier": name}
+        return {"canal": "whatsapp", "destinataire": number, "envoye": True, "fichier": name, "date_envoi": _record_send(db, code, "whatsapp", number, user)}
     # No WhatsApp API on the server: WhatsApp opens with the message written; the PDF (downloaded) is attached there.
     return {"canal": "whatsapp", "destinataire": number, "envoye": False, "fichier": name, "avertissement": robot_problem,
             "lien": f"https://wa.me/{number}?text={quote(payload.message)}"}
