@@ -1,13 +1,18 @@
-"""The WhatsApp robot: the agency's WhatsApp account, linked to the server like WhatsApp Web (library neonize), sends the
-mémoires de règlement directly, free of charge.
+"""The WhatsApp robots: each agency's WhatsApp account, linked to the server like WhatsApp Web (library neonize), sends the
+mémoires de règlement of its users directly, free of charge.
 
-This is not the official WhatsApp API: WhatsApp may block the number that is linked (use a number kept for this), and the
-link may stop working when WhatsApp changes. The administrator links the number once (QR code or code by phone number);
-the session is kept in the database, so the robot reconnects alone when the server restarts.
+This is not the official WhatsApp API: WhatsApp may block a number that is linked (use a number kept for this), and the
+link may stop working when WhatsApp changes. The administrator links each agency's number once (QR code or code by phone
+number); the sessions are kept in the database, so the robots reconnect alone when the server restarts.
+
+One robot per agency (app.agences.AGENCES), all in the same session store. dbo."TWhatsappRobot" (app table) keeps the
+number linked for each agency: a robot resumes the session of its own number, never another agency's. The number linked
+before the agencies were told apart is the Tunis one.
 """
 from __future__ import annotations
 
 import logging
+import re
 import threading
 import time
 from pathlib import Path
@@ -16,31 +21,28 @@ from typing import Any
 from sqlalchemy import text
 from sqlalchemy.engine import make_url
 
+from app.agences import AGENCES, DEFAULT_AGENCE
 from app.config import settings
 
 logger = logging.getLogger("app.whatsapp_robot")
 
 DEVICE_NAME = "agence-memoire"
-_lock = threading.RLock()
-_state: dict[str, Any] = {"statut": "arrete", "qr": None, "qr_le": None, "code": None, "numero": None, "erreur": None}
-_client: Any = None
-_thread: threading.Thread | None = None
+LINKS_DDL = """
+CREATE TABLE IF NOT EXISTS dbo."TWhatsappRobot" (
+    agence varchar(20) PRIMARY KEY, numero varchar(20) NOT NULL, update_date timestamp NOT NULL DEFAULT now()
+)
+"""
+_local_links: dict[str, str] = {}  # without a database (local SQLite store): the numbers linked, for this run only
 
 
-def _set(**values: Any) -> None:
-    with _lock:
-        _state.update(values)
-
-
-def status() -> dict[str, Any]:
-    with _lock:
-        state = dict(_state)
-    state["actif"] = bool(_thread and _thread.is_alive())
-    return state
+def _digits(value: Any) -> str:
+    """The phone number a WhatsApp id starts with (21693893000:12 -> 21693893000)."""
+    found = re.match(r"\d+", str(value or ""))
+    return found.group(0) if found else ""
 
 
 def session_store() -> str:
-    """Where whatsmeow keeps the session: a postgres:// URL (the app's database by default), or a SQLite file."""
+    """Where whatsmeow keeps the sessions: a postgres:// URL (the app's database by default), or a SQLite file."""
     if settings.whatsapp_robot_database_url:
         return settings.whatsapp_robot_database_url
     if settings.database_url and settings.database_url.startswith("postgres"):
@@ -48,184 +50,300 @@ def session_store() -> str:
     return str(Path(__file__).resolve().parent.parent / "whatsapp_robot.sqlite3")
 
 
-def has_session() -> bool:
-    """A number has been linked before (the robot can reconnect without a QR code)."""
-    store = session_store()
-    if not store.startswith("postgres"):
-        return Path(store).exists()
+def _engine() -> Any:
     from app.database import engine
+    return engine
+
+
+def links() -> dict[str, str]:
+    """agence -> the number linked for it."""
+    engine = _engine()
     if engine is None:
-        return False
+        return dict(_local_links)
+    try:
+        with engine.begin() as connection:
+            connection.execute(text(LINKS_DDL))
+            return {str(row[0]).strip(): str(row[1]).strip() for row in connection.execute(text('SELECT agence, numero FROM dbo."TWhatsappRobot"'))}
+    except Exception as exc:  # noqa: BLE001 - no link readable: the robots are simply not started
+        logger.warning("WhatsApp robot: links not readable: %s", exc)
+        return dict(_local_links)
+
+
+def _save_link(agence: str, numero: str | None) -> None:
+    if numero:
+        _local_links[agence] = numero
+    else:
+        _local_links.pop(agence, None)
+    engine = _engine()
+    if engine is None:
+        return
+    try:
+        with engine.begin() as connection:
+            connection.execute(text(LINKS_DDL))
+            if numero:
+                connection.execute(text(
+                    'INSERT INTO dbo."TWhatsappRobot" (agence, numero) VALUES (:a, :n) '
+                    "ON CONFLICT (agence) DO UPDATE SET numero = EXCLUDED.numero, update_date = now()"), {"a": agence, "n": numero})
+            else:
+                connection.execute(text('DELETE FROM dbo."TWhatsappRobot" WHERE agence = :a'), {"a": agence})
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("WhatsApp robot %s: link not saved: %s", agence, exc)
+
+
+def _stored_numbers() -> list[str]:
+    """The numbers that have a session in the store (postgres store only)."""
+    store = session_store()
+    engine = _engine()
+    if not store.startswith("postgres") or engine is None:
+        return []
     try:
         with engine.connect() as connection:
             if connection.execute(text("SELECT to_regclass('public.whatsmeow_device')")).scalar() is None:
-                return False
-            return bool(connection.execute(text("SELECT EXISTS (SELECT 1 FROM public.whatsmeow_device)")).scalar())
-    except Exception as exc:  # noqa: BLE001 - no session readable: the robot is simply not started
-        logger.warning("WhatsApp robot: session not readable: %s", exc)
+                return []
+            return [number for number in (_digits(row[0]) for row in connection.execute(text("SELECT jid FROM public.whatsmeow_device"))) if number]
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("WhatsApp robot: sessions not readable: %s", exc)
+        return []
+
+
+def _legacy_number(known: dict[str, str]) -> str | None:
+    """The number linked before the agencies were told apart (a session no agency has): the Tunis one."""
+    claimed = set(known.values())
+    return next((number for number in _stored_numbers() if number not in claimed), None)
+
+
+def has_session(agence: str = DEFAULT_AGENCE) -> bool:
+    """A number has been linked for the agency before (its robot can reconnect without a QR code)."""
+    known = links()
+    if agence in known:
+        return True
+    if agence != DEFAULT_AGENCE:
         return False
+    store = session_store()
+    if not store.startswith("postgres"):
+        return Path(store).exists() and not known
+    return _legacy_number(known) is not None
 
 
 def _own_number(client: Any) -> str | None:
     try:
-        return client.get_me().JID.User or None
+        return _digits(client.get_me().JID.User) or None
     except Exception:  # noqa: BLE001 - only shown to the administrator
         return None
 
 
-def _run(client: Any) -> None:
-    try:
-        client.connect()  # blocking until stop() / logout
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("WhatsApp robot stopped: %s", exc)
-        _set(statut="erreur", erreur=str(exc)[:300], qr=None)
-        return
-    with _lock:
-        if _state["statut"] not in ("deconnecte", "erreur"):
-            _state.update(statut="arrete", qr=None, code=None)
+class Robot:
+    def __init__(self, agence: str) -> None:
+        self.agence = agence
+        self.lock = threading.RLock()
+        self.state: dict[str, Any] = {"statut": "arrete", "qr": None, "qr_le": None, "code": None, "numero": None, "erreur": None}
+        self.client: Any = None
+        self.thread: threading.Thread | None = None
 
+    def set(self, **values: Any) -> None:
+        with self.lock:
+            self.state.update(values)
 
-def start() -> dict[str, Any]:
-    """Starts the robot (nothing if it runs): it reconnects with the saved session, or shows a QR code to link a number."""
-    global _client, _thread
-    with _lock:
-        if _thread and _thread.is_alive():
-            return status()
+    def status(self) -> dict[str, Any]:
+        with self.lock:
+            state = dict(self.state)
+        state["actif"] = bool(self.thread and self.thread.is_alive())
+        state["agence"] = self.agence
+        state["agence_nom"] = AGENCES[self.agence]["nom"]
+        state["numero_agence"] = AGENCES[self.agence]["whatsapp"]
+        return state
+
+    def _run(self, client: Any) -> None:
         try:
-            from neonize.client import NewClient
-            from neonize.events import ConnectedEv, DisconnectedEv, LoggedOutEv, PairStatusEv
-        except Exception as exc:  # noqa: BLE001 - library or system library (libmagic) missing on the server
-            _set(statut="indisponible", erreur=f"La bibliothèque WhatsApp n’est pas installée sur le serveur : {exc}"[:300])
-            return status()
-
-        client = NewClient(session_store(), uuid=DEVICE_NAME)
-
-        def on_qr(_client_: Any, data: bytes) -> None:
-            _set(statut="qr", qr=data.decode("utf-8", "replace") if isinstance(data, bytes) else str(data), qr_le=time.time(), erreur=None)
-
-        def on_connected(connected: Any, _event: Any) -> None:
-            _set(statut="connecte", qr=None, code=None, erreur=None, numero=_own_number(connected) or _state["numero"])
-            logger.info("WhatsApp robot connected (%s)", _state["numero"])
-
-        def on_paired(_client_: Any, event: Any) -> None:
-            try:
-                _set(numero=event.ID.User or _state["numero"])
-            except Exception:  # noqa: BLE001
-                pass
-
-        def on_logged_out(_client_: Any, _event: Any) -> None:
-            _set(statut="deconnecte", numero=None, qr=None, code=None)
-            logger.warning("WhatsApp robot: the number was unlinked")
-
-        def on_disconnected(_client_: Any, _event: Any) -> None:
-            with _lock:
-                if _state["statut"] == "connecte":
-                    _state["statut"] = "reconnexion"
-
-        client.qr(on_qr)
-        client.event(ConnectedEv)(on_connected)
-        client.event(PairStatusEv)(on_paired)
-        client.event(LoggedOutEv)(on_logged_out)
-        client.event(DisconnectedEv)(on_disconnected)
-        _client = client
-        _set(statut="demarrage", qr=None, code=None, erreur=None)
-        _thread = threading.Thread(target=_run, args=(client,), daemon=True, name="whatsapp-robot")
-        _thread.start()
-    return status()
-
-
-def stop(timeout: float = 8) -> None:
-    global _client, _thread
-    with _lock:
-        client, thread = _client, _thread
-        _client, _thread = None, None
-    if client is not None:
-        try:
-            client.stop()
+            client.connect()  # blocking until stop() / logout
         except Exception as exc:  # noqa: BLE001
-            logger.warning("WhatsApp robot: stop failed: %s", exc)
-    if thread is not None:
-        thread.join(timeout)
-    _set(statut="arrete", qr=None, code=None)
+            logger.warning("WhatsApp robot %s stopped: %s", self.agence, exc)
+            self.set(statut="erreur", erreur=str(exc)[:300], qr=None)
+            return
+        with self.lock:
+            if self.state["statut"] not in ("deconnecte", "erreur"):
+                self.state.update(statut="arrete", qr=None, code=None)
 
+    def _new_client(self) -> Any:
+        """The client of the agency's own session; without one, a client that pairs a new number (QR code)."""
+        from neonize.client import ClientFactory, NewClient
 
-def restart() -> dict[str, Any]:
-    stop()
-    return start()
+        store = session_store()
+        known = links()
+        if self.agence == DEFAULT_AGENCE and not known and not store.startswith("postgres"):
+            return NewClient(store, uuid=DEVICE_NAME)  # local SQLite store: its only session, as before
+        linked = known.get(self.agence)
+        number = linked or (_legacy_number(known) if self.agence == DEFAULT_AGENCE else None)
+        if number:
+            try:
+                devices = ClientFactory.get_all_devices_from_db(store)
+            except Exception as exc:  # noqa: BLE001
+                if not linked and len(_stored_numbers()) == 1:
+                    # the only session of the store, linked before the agencies: resumed as before
+                    logger.warning("WhatsApp robot %s: sessions not listed (%s), the only one is resumed", self.agence, exc)
+                    return NewClient(store, uuid=DEVICE_NAME)
+                raise
+            device = next((item for item in devices if _digits(item.JID.User) == number), None)
+            if device is not None:
+                return NewClient(store, jid=device.JID)
+            # its session is gone (unlinked from the phone): the number is linked again
+            _save_link(self.agence, None)
+        return NewClient(store, uuid=f"{DEVICE_NAME}-{self.agence}", new_device=True)
 
+    def start(self) -> dict[str, Any]:
+        """Starts the robot (nothing if it runs): it reconnects with its saved session, or shows a QR code to link a number."""
+        with self.lock:
+            if self.thread and self.thread.is_alive():
+                return self.status()
+            try:
+                from neonize.events import ConnectedEv, DisconnectedEv, LoggedOutEv, PairStatusEv
+            except Exception as exc:  # noqa: BLE001 - library or system library (libmagic) missing on the server
+                self.set(statut="indisponible", erreur=f"La bibliothèque WhatsApp n’est pas installée sur le serveur : {exc}"[:300])
+                return self.status()
+            try:
+                client = self._new_client()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("WhatsApp robot %s not started: %s", self.agence, exc)
+                self.set(statut="erreur", erreur=f"Le robot n’a pas pu démarrer : {exc}"[:300])
+                return self.status()
 
-def _wait(statuses: tuple[str, ...], seconds: float) -> bool:
-    end = time.time() + seconds
-    while time.time() < end:
-        if _state["statut"] in statuses:
-            return True
-        if _state["statut"] in ("erreur", "indisponible"):
-            return False
-        time.sleep(0.3)
-    return _state["statut"] in statuses
+            def on_qr(_client_: Any, data: bytes) -> None:
+                self.set(statut="qr", qr=data.decode("utf-8", "replace") if isinstance(data, bytes) else str(data), qr_le=time.time(), erreur=None)
 
+            def on_connected(connected: Any, _event: Any) -> None:
+                numero = _own_number(connected) or self.state["numero"]
+                self.set(statut="connecte", qr=None, code=None, erreur=None, numero=numero)
+                if numero:
+                    _save_link(self.agence, numero)
+                logger.info("WhatsApp robot %s connected (%s)", self.agence, numero)
 
-def pair_code(phone: str) -> str:
-    """Links by phone number instead of the QR code: the code to type in WhatsApp → Appareils connectés."""
-    start()
-    if _state["statut"] == "connecte":
-        raise RuntimeError("Un numéro est déjà connecté : déconnectez-le d’abord.")
-    if not _wait(("qr",), 25):
-        raise RuntimeError(_state["erreur"] or "Le robot n’a pas pu démarrer : réessayez.")
-    code = _client.PairPhone(phone, True)
-    _set(code=code)
-    return code
+            def on_paired(_client_: Any, event: Any) -> None:
+                try:
+                    self.set(numero=_digits(event.ID.User) or self.state["numero"])
+                except Exception:  # noqa: BLE001
+                    pass
 
+            def on_logged_out(_client_: Any, _event: Any) -> None:
+                self.set(statut="deconnecte", numero=None, qr=None, code=None)
+                _save_link(self.agence, None)
+                logger.warning("WhatsApp robot %s: the number was unlinked", self.agence)
 
-def logout() -> None:
-    client = _client
-    if client is not None:
-        try:
-            client.logout()
-        except Exception as exc:  # noqa: BLE001 - the session is dropped anyway
-            logger.warning("WhatsApp robot: logout failed: %s", exc)
-    stop()
-    _set(statut="deconnecte", numero=None)
+            def on_disconnected(_client_: Any, _event: Any) -> None:
+                with self.lock:
+                    if self.state["statut"] == "connecte":
+                        self.state["statut"] = "reconnexion"
 
+            client.qr(on_qr)
+            client.event(ConnectedEv)(on_connected)
+            client.event(PairStatusEv)(on_paired)
+            client.event(LoggedOutEv)(on_logged_out)
+            client.event(DisconnectedEv)(on_disconnected)
+            self.client = client
+            self.set(statut="demarrage", qr=None, code=None, erreur=None)
+            self.thread = threading.Thread(target=self._run, args=(client,), daemon=True, name=f"whatsapp-robot-{self.agence}")
+            self.thread.start()
+        return self.status()
 
-def configured() -> bool:
-    """The robot is used for the mémoires: it runs, or a number was linked before."""
-    return bool(_thread and _thread.is_alive()) or has_session()
+    def stop(self, timeout: float = 8) -> None:
+        with self.lock:
+            client, thread = self.client, self.thread
+            self.client, self.thread = None, None
+        if client is not None:
+            try:
+                client.stop()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("WhatsApp robot %s: stop failed: %s", self.agence, exc)
+        if thread is not None:
+            thread.join(timeout)
+        self.set(statut="arrete", qr=None, code=None)
 
+    def restart(self) -> dict[str, Any]:
+        self.stop()
+        return self.start()
 
-def send_document(number: str, pdf: bytes, filename: str, caption: str) -> None:
-    """The PDF with the message as caption, to the client's WhatsApp (raises when the robot is not connected)."""
-    connected = False
-    try:
-        connected = bool(_client is not None and _client.is_connected)
-    except Exception:  # noqa: BLE001
+    def wait(self, statuses: tuple[str, ...], seconds: float) -> bool:
+        end = time.time() + seconds
+        while time.time() < end:
+            if self.state["statut"] in statuses:
+                return True
+            if self.state["statut"] in ("erreur", "indisponible"):
+                return False
+            time.sleep(0.3)
+        return self.state["statut"] in statuses
+
+    def pair_code(self, phone: str) -> str:
+        """Links by phone number instead of the QR code: the code to type in WhatsApp → Appareils connectés."""
+        self.start()
+        if self.state["statut"] == "connecte":
+            raise RuntimeError("Un numéro est déjà connecté : déconnectez-le d’abord.")
+        if not self.wait(("qr",), 25):
+            raise RuntimeError(self.state["erreur"] or "Le robot n’a pas pu démarrer : réessayez.")
+        code = self.client.PairPhone(phone, True)
+        self.set(code=code)
+        return code
+
+    def logout(self) -> None:
+        client = self.client
+        if client is not None:
+            try:
+                client.logout()
+            except Exception as exc:  # noqa: BLE001 - the session is dropped anyway
+                logger.warning("WhatsApp robot %s: logout failed: %s", self.agence, exc)
+        self.stop()
+        _save_link(self.agence, None)
+        self.set(statut="deconnecte", numero=None)
+
+    def configured(self) -> bool:
+        """The robot is used for the agency's mémoires: it runs, or a number was linked for the agency before."""
+        return bool(self.thread and self.thread.is_alive()) or has_session(self.agence)
+
+    def send_document(self, number: str, pdf: bytes, filename: str, caption: str) -> None:
+        """The PDF with the message as caption, to the client's WhatsApp (raises when the robot is not connected)."""
         connected = False
-    if _state["statut"] != "connecte" or not connected:
-        # the link dropped (server restarted, connection replaced): the robot reconnects with the saved session
-        if _state["statut"] == "connecte" and not connected:
-            restart()
-        else:
-            start()
-        if not _wait(("connecte",), 30):
-            raise RuntimeError("le robot WhatsApp n’est pas connecté (Administration → WhatsApp : scannez le QR code).")
-    # WhatsApp gives the account's own address for the number (many accounts are now reached by a hidden id, not by
-    # number@s.whatsapp.net): a message sent to a made-up address is accepted but never delivered.
-    answers = _client.is_on_whatsapp(f"+{number}")
-    found = next((answer for answer in answers if getattr(answer, "IsIn", False)), None)
-    if found is None:
-        raise RuntimeError(f"le numéro +{number} n’a pas de compte WhatsApp.")
-    jid = found.JID
-    if not getattr(jid, "User", ""):
-        from neonize.utils import build_jid
-        jid = build_jid(number)
-    response = _client.send_document(jid, pdf, caption=caption[:1000] or None, filename=filename, mimetype="application/pdf")
-    logger.info("WhatsApp robot: mémoire sent to %s@%s (message %s)", jid.User, jid.Server, getattr(response, "ID", "?"))
+        try:
+            connected = bool(self.client is not None and self.client.is_connected)
+        except Exception:  # noqa: BLE001
+            connected = False
+        if self.state["statut"] != "connecte" or not connected:
+            # the link dropped (server restarted, connection replaced): the robot reconnects with the saved session
+            if self.state["statut"] == "connecte" and not connected:
+                self.restart()
+            else:
+                self.start()
+            if not self.wait(("connecte",), 30):
+                raise RuntimeError(f"le robot WhatsApp de l’agence de {AGENCES[self.agence]['nom']} n’est pas connecté (Administration → WhatsApp : scannez le QR code).")
+        client = self.client
+        # WhatsApp gives the account's own address for the number (many accounts are now reached by a hidden id, not by
+        # number@s.whatsapp.net): a message sent to a made-up address is accepted but never delivered.
+        answers = client.is_on_whatsapp(f"+{number}")
+        found = next((answer for answer in answers if getattr(answer, "IsIn", False)), None)
+        if found is None:
+            raise RuntimeError(f"le numéro +{number} n’a pas de compte WhatsApp.")
+        jid = found.JID
+        if not getattr(jid, "User", ""):
+            from neonize.utils import build_jid
+            jid = build_jid(number)
+        response = client.send_document(jid, pdf, caption=caption[:1000] or None, filename=filename, mimetype="application/pdf")
+        logger.info("WhatsApp robot %s: mémoire sent to %s@%s (message %s)", self.agence, jid.User, jid.Server, getattr(response, "ID", "?"))
+
+
+_robots: dict[str, Robot] = {key: Robot(key) for key in AGENCES}
+
+
+def robot(agence: str = DEFAULT_AGENCE) -> Robot:
+    return _robots[agence if agence in _robots else DEFAULT_AGENCE]
 
 
 def start_if_linked() -> None:
-    """At the server start: the robot reconnects when a number was linked."""
-    try:
-        if has_session():
-            start()
-    except Exception as exc:  # noqa: BLE001 - never stops the server
-        logger.warning("WhatsApp robot not started: %s", exc)
+    """At the server start: each agency's robot reconnects when a number was linked for it."""
+    for item in _robots.values():
+        try:
+            if has_session(item.agence):
+                item.start()
+        except Exception as exc:  # noqa: BLE001 - never stops the server
+            logger.warning("WhatsApp robot %s not started: %s", item.agence, exc)
+
+
+def stop_all(timeout: float = 8) -> None:
+    for item in _robots.values():
+        item.stop(timeout)

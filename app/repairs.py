@@ -18,17 +18,19 @@ STALE_CONTACT = """
 """
 
 
-# Every user works for the Tunis agency (the login has no Agence choice any more): each start of the API, so after every
-# deployment, every user's lieu is set to Tunis, whatever it was (null, Hammamet...).
+# A user's lieu is its agency (Tunis or Hammamet, chosen in Administration → Utilisateurs): it says which WhatsApp number
+# and email its mémoires de règlement are sent from. Each start of the API, a lieu that names neither (null, empty,
+# anything else) is set to Tunis; Hammamet is kept.
 USERS_LIEU = "Tunis"
+KNOWN_LIEUX = ["Tunis", "Hammamet"]
 
 
 def _users_lieu() -> None:
     db = SessionLocal()
     try:
         fixed = db.execute(
-            text(f'UPDATE "{settings.db_schema}"."{settings.db_user_table}" SET lieu = :lieu WHERE lieu IS DISTINCT FROM :lieu'),
-            {"lieu": USERS_LIEU},
+            text(f'UPDATE "{settings.db_schema}"."{settings.db_user_table}" SET lieu = :lieu WHERE lieu IS NULL OR NOT (TRIM(lieu) = ANY(:known))'),
+            {"lieu": USERS_LIEU, "known": KNOWN_LIEUX},
         ).rowcount
         db.commit()
         if fixed:

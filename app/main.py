@@ -59,7 +59,7 @@ async def lifespan(_app: FastAPI):
     await run_in_threadpool(run_repairs)  # corrects data left wrong by earlier versions
     await run_in_threadpool(whatsapp_robot.start_if_linked)  # the linked WhatsApp number reconnects
     yield
-    await run_in_threadpool(whatsapp_robot.stop, 3)
+    await run_in_threadpool(whatsapp_robot.stop_all, 3)
 
 
 app = FastAPI(title="Assurance API", version="0.1.0", lifespan=lifespan)

@@ -27,6 +27,7 @@ from sqlalchemy.orm import Session
 from app.auth import require_current_user
 from app.config import settings
 from app import whatsapp_robot
+from app.agences import AGENCES, agence_of_user, email_sender
 from app.database import get_db
 from app.pdf_simple import PAGE_H, PAGE_W, Pdf, fit, text_width as pdf_width
 from app.routers.impayes import unpaid_statement
@@ -200,11 +201,12 @@ class Envoi(BaseModel):
         return None if isinstance(value, str) and not value.strip() else value
 
 
-def _send_email(to: str, subject: str, body: str, pdf: bytes, name: str) -> None:
-    """The message with the PDF attached (raises on failure): the Brevo API when its key is set, else SMTP."""
-    sender = settings.smtp_from or settings.smtp_user or to
+def _send_email(to: str, subject: str, body: str, pdf: bytes, name: str, agence: str) -> None:
+    """The message with the PDF attached (raises on failure), from the agency's address: the Brevo API when its key is
+    set, else SMTP."""
+    sender = email_sender(agence) or to
     if settings.brevo_api_key:
-        if not (settings.smtp_from or settings.smtp_user):
+        if not email_sender(agence):
             raise RuntimeError("Indiquez sur le serveur l’adresse d’envoi (SMTP_FROM), validée comme expéditeur dans Brevo.")
         answer = httpx.post("https://api.brevo.com/v3/smtp/email", timeout=30, headers={"api-key": settings.brevo_api_key, "accept": "application/json"},
                             json={"sender": {"name": AGENCY[0], "email": sender}, "to": [{"email": to}], "subject": subject, "textContent": body,
@@ -269,8 +271,10 @@ def _send_whatsapp(number: str, message: str, pdf: bytes, name: str) -> None:
 
 
 @router.post("/{code_client}/envoyer")
-def send_memoire(code_client: str, payload: Envoi, db: Session = Depends(get_db)) -> dict[str, Any]:
+def send_memoire(code_client: str, payload: Envoi, user: dict[str, Any] = Depends(require_current_user), db: Session = Depends(get_db)) -> dict[str, Any]:
+    """Sent from the WhatsApp number or the email address of the user's agency (its lieu: Tunis, Hammamet)."""
     code = code_client.strip()
+    agence = agence_of_user(db, user)
     client = _client(db, code)
     rows = _rows(db, code, payload.piece, payload.date_debut, payload.date_fin, payload.code_compagnie, payload.tc)
     if not rows:
@@ -281,20 +285,22 @@ def send_memoire(code_client: str, payload: Envoi, db: Session = Depends(get_db)
         if not EMAIL_RE.match(to):
             raise HTTPException(status_code=422, detail="Adresse email invalide.")
         try:
-            _send_email(to, payload.sujet.strip() or f"Mémoire de règlement – {AGENCY[0]}", payload.message, pdf, name)
+            _send_email(to, payload.sujet.strip() or f"Mémoire de règlement – {AGENCY[0]}", payload.message, pdf, name, agence)
         except Exception as exc:  # noqa: BLE001 - the reason is shown to the user
             logger.warning("mémoire %s: email to %s failed: %s", code, to, exc)
             raise HTTPException(status_code=502, detail=f"L’email n’a pas pu être envoyé : {exc}") from exc
-        return {"canal": "email", "destinataire": to, "envoye": True, "fichier": name}
+        return {"canal": "email", "destinataire": to, "envoye": True, "fichier": name, "agence": AGENCES[agence]["nom"]}
     number = whatsapp_number(to)
     if len(number) < 10:
         raise HTTPException(status_code=422, detail="Numéro WhatsApp invalide.")
-    # The WhatsApp robot (the agency's number linked in Administration → WhatsApp) sends it directly, free of charge.
+    # The WhatsApp robot of the user's agency (its number linked in Administration → WhatsApp) sends it directly, free of
+    # charge; never the robot of another agency.
     robot_problem = None
-    if whatsapp_robot.configured():
+    robot = whatsapp_robot.robot(agence)
+    if robot.configured():
         try:
-            whatsapp_robot.send_document(number, pdf, name, payload.message)
-            return {"canal": "whatsapp", "destinataire": number, "envoye": True, "fichier": name}
+            robot.send_document(number, pdf, name, payload.message)
+            return {"canal": "whatsapp", "destinataire": number, "envoye": True, "fichier": name, "agence": AGENCES[agence]["nom"]}
         except Exception as exc:  # noqa: BLE001 - the share fallback below is offered, with the reason
             logger.warning("mémoire %s: WhatsApp robot to %s failed: %s", code, number, exc)
             robot_problem = f"Envoi direct impossible : {exc}"

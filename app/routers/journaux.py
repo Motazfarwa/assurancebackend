@@ -997,10 +997,13 @@ FINANCIAL_SQL = {
     "technique": """
 SELECT 'R' AS ope, r.date_reg_cli::date AS date_op, r.num_reg_cli AS numero, d."Num_Recu" AS ligne,
        TRIM(r.code_client) AS code_client, TRIM(c.nom_client) AS nom_client, TRIM(q.num_int) AS num_police, q.echeance,
-       CASE WHEN TRIM(q.tc) = 'T' THEN 'T' || COALESCE(TRIM(q."Periode"), '') ELSE TRIM(q.tc) END AS tc,
+       -- T12/2026, C11/2026: the terme or the comptant of which month (a comptant not validated yet has no period: C)
+       TRIM(q.tc) || COALESCE(TRIM(q."Periode"), '') AS tc,
        q.montant_quittance AS prime, d."Montant" AS reglement,
        CASE WHEN ROW_NUMBER() OVER (PARTITION BY r.num_reg_cli ORDER BY d."Num_Recu") = 1 THEN r.mont_reg_cli END AS total,
-       TRIM(r.num_piece) AS num_cheq, p.datep::date AS date_cheq, TRIM(r.code_banque) AS compte,
+       TRIM(r.num_piece) AS num_cheq,
+       -- the date of the pièce; a règlement without a pièce in TPiece (espèces…): the day it was paid
+       COALESCE(p.datep, r.date_reg_cli)::date AS date_cheq, TRIM(r.code_banque) AS compte,
        NULL AS sin_rist,
        -- a prime paid into the account of another company, as the legacy: "LLOYD VERSÉ GAT" (company of the quittance,
        -- then the company of the account)

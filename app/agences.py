@@ -1,0 +1,53 @@
+"""The agencies of the cabinet: each sends its mémoires de règlement from its own WhatsApp number and its own email.
+
+A user belongs to the agency of its « lieu » (Administration → Utilisateurs); a user without a known lieu is of Tunis.
+"""
+from __future__ import annotations
+
+import re
+from typing import Any
+
+from sqlalchemy import text
+from sqlalchemy.orm import Session
+
+from app.config import settings
+
+DEFAULT_AGENCE = "tunis"
+# whatsapp: the agency's WhatsApp number (digits, with the country code), the one to link in Administration → WhatsApp
+AGENCES: dict[str, dict[str, str]] = {
+    "tunis": {"nom": "Tunis", "whatsapp": "21693893000"},
+    "hammamet": {"nom": "Hammamet", "whatsapp": "21626746572"},
+}
+
+
+def agence_key(value: Any) -> str:
+    """The agency a lieu (« Tunis », « Agence Hammamet »…) names; Tunis when it names none."""
+    lieu = re.sub(r"[^a-z]", "", str(value or "").lower())
+    for key in AGENCES:
+        if key != DEFAULT_AGENCE and key in lieu:
+            return key
+    return DEFAULT_AGENCE
+
+
+def lieu_of(value: Any) -> str:
+    """The lieu stored for a user: the name of its agency."""
+    return AGENCES[agence_key(value)]["nom"]
+
+
+def agence_of_user(db: Session, user: dict[str, Any]) -> str:
+    """The agency of the signed-in user: its lieu in the users table now (a change applies without signing in again),
+    else the lieu of its session."""
+    try:
+        lieu = db.execute(
+            text(f'SELECT lieu FROM "{settings.db_schema}"."{settings.db_user_table}" WHERE "Nom_Utilisateur" = :u LIMIT 1'),
+            {"u": str(user.get("sub") or "")},
+        ).scalar()
+    except Exception:  # noqa: BLE001 - the session's lieu is used
+        db.rollback()
+        lieu = None
+    return agence_key(lieu if lieu is not None else user.get("lieu"))
+
+
+def email_sender(agence: str) -> str | None:
+    """The address the agency's emails are sent from (SMTP_FROM_<AGENCE> on the server), else the server's own."""
+    return getattr(settings, f"smtp_from_{agence}", None) or settings.smtp_from or settings.smtp_user

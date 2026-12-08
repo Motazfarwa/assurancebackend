@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 from app import login_security
 from app.auth import hash_password, require_admin
 from app.database import get_db
-from app.repairs import USERS_LIEU
+from app.agences import lieu_of
 from app.routers.auth import users_table
 
 
@@ -71,13 +71,13 @@ def create_user(payload: UserCreate, db: Session = Depends(get_db)) -> dict[str,
     try:
         if db.execute(select(table.c.Nom_Utilisateur).where(table.c.Nom_Utilisateur == username).limit(1)).first() is not None:
             raise HTTPException(status_code=409, detail="Ce nom d'utilisateur existe déjà.")
-        db.execute(insert(table).values(Code_Depot=payload.code_depot, Nom_Utilisateur=username, ModP=hash_password(payload.password), lieu=USERS_LIEU,
+        db.execute(insert(table).values(Code_Depot=payload.code_depot, Nom_Utilisateur=username, ModP=hash_password(payload.password), lieu=lieu_of(payload.lieu),
                                         **({"email": email} if "email" in table.c else {})))
         db.commit()
     except SQLAlchemyError as exc:
         db.rollback()
         raise HTTPException(status_code=503, detail="Impossible de créer l'utilisateur.") from exc
-    return {"username": username, "lieu": USERS_LIEU}
+    return {"username": username, "lieu": lieu_of(payload.lieu)}
 
 
 @router.put("/{username}")
@@ -87,7 +87,7 @@ def update_user(username: str, payload: UserUpdate, db: Session = Depends(get_db
     if payload.password is not None:
         values["ModP"] = hash_password(payload.password)
     if "lieu" in payload.model_fields_set:
-        values["lieu"] = USERS_LIEU  # every user is of the Tunis agency
+        values["lieu"] = lieu_of(payload.lieu)  # the user's agency: Tunis or Hammamet (Tunis when it names none)
     if payload.archive is not None:
         if _is_admin_name(username):
             raise HTTPException(status_code=400, detail="Le compte administrateur ne peut pas être archivé.")

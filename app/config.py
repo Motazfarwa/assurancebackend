@@ -69,6 +69,9 @@ class Settings(BaseSettings):
     smtp_user: str | None = None
     smtp_password: str | None = None
     smtp_from: str | None = None
+    # the address each agency's mémoires de règlement are emailed from (else SMTP_FROM); with Brevo, a validated sender
+    smtp_from_tunis: str | None = None
+    smtp_from_hammamet: str | None = None
     brevo_api_key: str | None = None
     # Predefined administrator, authenticated without the user table (override with ADMIN_PASSWORD).
     admin_username: str = "admin"
