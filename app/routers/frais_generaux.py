@@ -33,6 +33,8 @@ HIDDEN_TYPES = {"RCOMM STAR M. JEMMALI", "RCOMM BIAT ASSUR M. JEMMALI", "RCOMM M
 HIDDEN_ETAT_CODES = ["E01"]
 # E01 is offered again when a recette is entered, under the name the agency gives it.
 TYPE_LABELS = {"E01": "Recettes diverses"}
+# Recettes diverses (E01) is offered under the frais généraux (W.J) too; entered there, it is saved as a recette ('E').
+SHARED_TYPES = {"D": [("E01", "E")]}
 
 
 def _label_key(label: Any) -> str:
@@ -86,10 +88,13 @@ def options(db: Session = Depends(get_db)) -> dict[str, Any]:
         ).bindparams(bindparam("natures", expanding=True)), {"natures": list(NATURES)}).mappings().all()
     except SQLAlchemyError as exc:
         raise _fail(exc) from exc
+    def offered(code: str) -> list[dict[str, Any]]:
+        shared = SHARED_TYPES.get(code, [])
+        return [{**dict(t), "libelle": TYPE_LABELS.get(t["code_type"], t["libelle"])} for t in types
+                if (t["nature"] == code or (t["code_type"], t["nature"]) in shared) and _label_key(t["libelle"]) not in HIDDEN_TYPES]
+
     return {
-        "natures": [{"code": code, "libelle": label, "types": [{**dict(t), "libelle": TYPE_LABELS.get(t["code_type"], t["libelle"])} for t in types
-                                                                   if t["nature"] == code and _label_key(t["libelle"]) not in HIDDEN_TYPES]}
-                    for code, label in NATURES.items()],
+        "natures": [{"code": code, "libelle": label, "types": offered(code)} for code, label in NATURES.items()],
         "modes": [{"code": code, "libelle": label} for code, label in MODES.items()],
         "banques": [dict(row) for row in banks],
         "banque_par_nature": {row["nature"]: row["code_banque"] for row in last},
@@ -127,6 +132,9 @@ def list_frais(
 
 @router.post("", status_code=201)
 def create_frais(payload: FraisCreate, db: Session = Depends(get_db)) -> dict[str, Any]:
+    for code_type, nature in SHARED_TYPES.get(payload.nature, []):
+        if payload.code_type.strip() == code_type:
+            payload.nature = nature
     try:
         known = db.execute(
             text("SELECT 1 FROM dbo.ttype_dep WHERE TRIM(code_type) = :c AND TRIM(typ_dep) = :n"),
