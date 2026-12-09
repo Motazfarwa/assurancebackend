@@ -13,6 +13,9 @@ from app.database import get_db
 router = APIRouter(prefix="/api/impayes-agence", tags=["Etat des impayés"], dependencies=[Depends(require_current_user)])
 
 
+# The client's first address is the one shown, unless it holds no letter (".", "0", empty) while its second one does.
+FIRST_ADDRESS = "(TRIM(COALESCE(c.adresse, '')) ~ '[[:alpha:]]' OR TRIM(COALESCE(c.adresse_b, '')) !~ '[[:alpha:]]')"
+
 def unpaid_table(db: Session) -> Table:
     try:
         return Table(settings.db_unpaid_table, MetaData(), schema=settings.db_schema, autoload_with=db.get_bind())
@@ -317,8 +320,12 @@ def unpaid_statement(
             WHERE TRIM(d."Num_quitance") IN (SELECT TRIM(num_quittance) FROM q)
             GROUP BY 1
         )
-        SELECT TRIM(q.code_client) AS code_client, TRIM(c.nom_client) AS nom_client, TRIM(c.adresse) AS adresse,
-               TRIM(c.ville) AS ville, c.cp, TRIM(c."Type_Client") AS type_client,
+        -- the address of the mémoire: the first one of the client's file, or its second one (adresse_b: often the
+        -- office of a company) when the first holds only a placeholder (".", "0")
+        SELECT TRIM(q.code_client) AS code_client, TRIM(c.nom_client) AS nom_client,
+               CASE WHEN {FIRST_ADDRESS} THEN TRIM(c.adresse) ELSE TRIM(c.adresse_b) END AS adresse,
+               CASE WHEN {FIRST_ADDRESS} THEN TRIM(c.ville) ELSE TRIM(c.ville_b) END AS ville,
+               CASE WHEN {FIRST_ADDRESS} THEN c.cp ELSE c.cp_b END AS cp, TRIM(c."Type_Client") AS type_client,
                TRIM(q.num_quittance) AS num_quittance, TRIM(q.num_int) AS num_int, TRIM(q.tc) AS tc, TRIM(q."Periode") AS periode,
                q.echeance, q.montant_quittance, q.solde_quittance, COALESCE(i.montant, 0) AS en_instance, i.pieces,
                COALESCE(g.montant, 0) AS regle, g.date_reglement,

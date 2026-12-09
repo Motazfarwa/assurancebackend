@@ -65,7 +65,12 @@ def _client(db: Session, code: str) -> dict[str, Any]:
     row = db.execute(text(f'SELECT * FROM "{settings.db_schema}"."TClient" WHERE TRIM(code_client) = :c LIMIT 1'), {"c": code}).mappings().first()
     if row is None:
         raise HTTPException(status_code=404, detail=f"Client {code} introuvable.")
-    return dict(row)
+    client = dict(row)
+    # its first address holds only a placeholder (".", "0") while the second one (adresse_b) is filled: the second one
+    letters = re.compile(r"[^\W\d_]")
+    if not letters.search(str(client.get("adresse") or "")) and letters.search(str(client.get("adresse_b") or "")):
+        client.update(adresse=client.get("adresse_b"), ville=client.get("ville_b"), cp=client.get("cp_b"))
+    return client
 
 
 def _values(client: dict[str, Any], json_keys: tuple[str, ...], columns: tuple[str, ...]) -> list[str]:
