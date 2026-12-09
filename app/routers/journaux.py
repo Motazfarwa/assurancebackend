@@ -1875,6 +1875,50 @@ def journal_periods(
     return {"items": items, "anterieur": older}
 
 
+@router.get("/feuille/periodes")
+def cash_sheet_periods(
+    compagnie: int = Query(...),
+    date_feuille: date = Query(..., alias="date", description="The most recent feuille listed is the one of this date"),
+    nombre: int = Query(default=12, ge=1, le=48),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """"Lister" of the feuille de caisse: one line per feuille of the company, the half months from the one of the date
+    back and the other days lines were declared on, each with the encaissements and the dépenses of its two journals
+    and whether it is validated."""
+    _ensure_journal_validated(db)
+    _ensure_validated(db)
+    days = _journal_days(date_feuille, nombre)
+    starts = [_period_start(day) for day in days]
+    params = {"starts": starts, "ends": days, "first": starts[-1], "last": days[0], "compagnie": compagnie, "excluded": EXCLUDED_COMPANIES}
+    try:
+        db.execute(text("SET LOCAL enable_nestloop = off"))
+        receipts = db.execute(text(RECEIPT_PERIODS_SQL), params).mappings().all()
+        expenses = db.execute(text(EXPENSE_PERIODS_SQL), {**params, "nature": None}).mappings().all()
+        found = sorted({row["jour"] for row in [*receipts, *expenses] if row["jour"]})
+        validated = db.execute(text(
+            'SELECT jour, utilisateur, date_saisie FROM dbo."TFeuilleCaisseValide" WHERE code_compagnie = :c AND jour = ANY(CAST(:days AS date[]))'
+        ), {"c": compagnie, "days": found}).mappings().all()
+    except SQLAlchemyError as exc:
+        raise _fail(exc) from exc
+    finally:
+        db.rollback()
+    validations = {row["jour"]: {"utilisateur": row["utilisateur"], "date_saisie": row["date_saisie"].isoformat(timespec="minutes") if row["date_saisie"] else None}
+                   for row in validated}
+    sheets: dict[date, dict[str, Any]] = {}
+    for rows, count, amount in ((receipts, "encaissements", "montant_encaissements"), (expenses, "depenses", "montant_depenses")):
+        for row in rows:
+            if row["jour"] is None:
+                continue
+            sheet = sheets.setdefault(row["jour"], {
+                "jour": row["jour"].isoformat(), "debut": row["debut"].isoformat(), "quinzaine": row["debut"] < row["jour"],
+                "encaissements": 0, "montant_encaissements": 0.0, "depenses": 0, "montant_depenses": 0.0,
+                "validation": validations.get(row["jour"]),
+            })
+            sheet[count] = int(row["declarees"] or 0) + int(row["a_declarer"] or 0)
+            sheet[amount] = round(float(row["montant_declare"] or 0) + float(row["montant_a_declarer"] or 0), 3)
+    return {"items": [sheets[day] for day in sorted(sheets, reverse=True)]}
+
+
 class ValiderJournal(BaseModel):
     type: str = Field(pattern="^(encaissement|depense)$")
     jour: date
