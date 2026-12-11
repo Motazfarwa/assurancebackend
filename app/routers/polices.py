@@ -313,7 +313,7 @@ def create_police_with_quittance(
                             "Taxe", timbre,
                             cout_attestation, transport,
                             frais_quit, "Num_Attestation",
-                            observation, type_quittance
+                            observation, type_quittance, tc
                         )
                         VALUES (
                             :num_quittance, :num_int,
@@ -326,7 +326,7 @@ def create_police_with_quittance(
                             :taxe, :timbre,
                             :cout_attestation, :transport,
                             :frais_quit, :num_attestation,
-                            :observation, :type_quittance
+                            :observation, :type_quittance, :tc
                         )
                     """),
                     {
@@ -337,7 +337,9 @@ def create_police_with_quittance(
                         "date_saisie": q.date_saisie
                             or datetime.now(),
                         "date_emission": q.date_emission,
-                        "echeance": q.echeance,
+                        # As the legacy data: the first quittance of a police falls due on its date d'effet, au
+                        # comptant, a quittance de prime ('P', the type Saisir les pièces de règlement lists).
+                        "echeance": q.echeance or p.effet,
                         "periode": q.periode,
                         "prime_net": q.prime_net,
                         "prime_total": q.prime_total,
@@ -351,7 +353,8 @@ def create_police_with_quittance(
                         "frais_quit": q.frais_quit,
                         "num_attestation": q.num_attestation,
                         "observation": q.observation,
-                        "type_quittance": q.type_quittance,
+                        "type_quittance": (q.type_quittance or "").strip() or "P",
+                        "tc": "C",
                     }
                 )
 
