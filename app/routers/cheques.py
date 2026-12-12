@@ -85,7 +85,7 @@ def _open_quittances(db: Session, code_client: str, exclude_nump: str | None = N
             FROM dbo."TQuittance" q
             LEFT JOIN dbo."TPolice" p ON TRIM(p.num_int) = TRIM(q.num_int)
             WHERE TRIM(q.code_client) = :client AND COALESCE(q.solde_quittance, 0) > 0.0005
-              AND TRIM(q.type_quittance) = 'P' AND COALESCE(q.annule, 'N') <> 'O'
+              AND COALESCE(NULLIF(TRIM(q.type_quittance), ''), 'P') = 'P' AND COALESCE(q.annule, 'N') <> 'O'
             ORDER BY q.echeance, q.num_quittance
             """
         ),

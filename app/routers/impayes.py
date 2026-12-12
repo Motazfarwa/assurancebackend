@@ -297,7 +297,7 @@ def unpaid_statement(
         q AS MATERIALIZED (
             SELECT q.*, {BORDEREAU_COMPANY_SQL.format(schema=schema)} AS cie_bordereau
             FROM "{schema}"."TQuittance" q
-            WHERE TRIM(q.type_quittance) = 'P' AND q.solde_quittance > 0 AND COALESCE(q.annule, 'N') <> 'O'
+            WHERE COALESCE(NULLIF(TRIM(q.type_quittance), ''), 'P') = 'P' AND q.solde_quittance > 0 AND COALESCE(q.annule, 'N') <> 'O'
               AND (:code = '' OR TRIM(q.code_client) = :code)
               AND (:tc = '' OR UPPER(TRIM(q.tc)) = :tc)
               AND (NOT :mise OR q.mised = 'O' OR q.observation ILIKE '%mise en demeure%')
@@ -375,7 +375,7 @@ WITH q AS MATERIALIZED (
            COALESCE(q.montant_quittance, 0) AS montant, GREATEST(COALESCE(q.solde_quittance, 0), 0) AS solde,
            {bordereau_company} AS cie_bordereau
     FROM "{schema}"."TQuittance" q
-    WHERE TRIM(q.type_quittance) = 'P' AND COALESCE(q.annule, 'N') <> 'O'
+    WHERE COALESCE(NULLIF(TRIM(q.type_quittance), ''), 'P') = 'P' AND COALESCE(q.annule, 'N') <> 'O'
       AND {echeance} >= :debut AND {echeance} < :lendemain
       AND (:code = '' OR TRIM(q.code_client) = :code)
       AND (:tc = '' OR UPPER(TRIM(q.tc)) = :tc)

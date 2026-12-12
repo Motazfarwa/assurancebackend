@@ -102,7 +102,7 @@ WITH paid AS MATERIALIZED (
 ),
 q AS MATERIALIZED (
     SELECT q.* FROM dbo."TQuittance" q
-    WHERE TRIM(q.type_quittance) = 'P' AND COALESCE(q.annule, 'N') <> 'O'
+    WHERE COALESCE(NULLIF(TRIM(q.type_quittance), ''), 'P') = 'P' AND COALESCE(q.annule, 'N') <> 'O'
       AND (
         (COALESCE(q."Comptabiliser", 'N') <> 'O' AND TRIM(q.num_quittance) IN (SELECT num_quittance FROM paid))
         OR (:done AND q."Date_Comptabiliser" >= :done_from AND q."Date_Comptabiliser" < :next_day)
@@ -1712,7 +1712,7 @@ q AS (
     SELECT DISTINCT ON (TRIM(q.num_quittance)) TRIM(q.num_quittance) AS num_quittance, TRIM(q.num_int) AS num_int,
            COALESCE(q.solde_quittance, 0) <= 0.0005 AS soldee
     FROM dbo."TQuittance" q
-    WHERE TRIM(q.num_quittance) IN (SELECT num_quittance FROM lines) AND TRIM(q.type_quittance) = 'P' AND COALESCE(q.annule, 'N') <> 'O'
+    WHERE TRIM(q.num_quittance) IN (SELECT num_quittance FROM lines) AND COALESCE(NULLIF(TRIM(q.type_quittance), ''), 'P') = 'P' AND COALESCE(q.annule, 'N') <> 'O'
     ORDER BY TRIM(q.num_quittance)
 ),
 pol AS (

@@ -158,6 +158,12 @@ class QuittanceCreate(BaseModel):
     echeance: datetime | None = None
     tc: str | None = Field(default=None, pattern="^[TC]$")
     prime_net: float | None = None
+    # the parts of the prime totale (+ frais_quit, taxe) and of the montant (+ timbre, cout_attestation, transport)
+    frais_quit: float | None = None
+    taxe: float | None = None
+    timbre: float | None = None
+    cout_attestation: float | None = None
+    transport: float | None = None
     prime_total: float | None = None
     commission: float | None = None
     montant_quittance: float | None = None
@@ -185,9 +191,11 @@ def create_quittance(payload: QuittanceCreate, db: Session = Depends(get_db)) ->
         db.execute(
             text(
                 'INSERT INTO dbo."TQuittance" (num_quittance, num_int, code_client, code_branche, date_saisie, date_emission, echeance, '
-                'tc, "Periode", prime_net, prime_total, commission, montant_quittance, solde_quittance, "Date_Reglement", "Date_M", observation, type_quittance) '
+                'tc, "Periode", prime_net, prime_total, commission, montant_quittance, solde_quittance, "Date_Reglement", "Date_M", observation, type_quittance, '
+                'frais_quit, "Taxe", timbre, cout_attestation, transport) '
                 "VALUES (:num_quittance, :num_int, :code_client, :code_branche, :date_saisie, :date_emission, :echeance, "
-                ":tc, :periode, :prime_net, :prime_total, :commission, :montant_quittance, :solde_quittance, :date_reglement, :date_m, '', 'P')"
+                ":tc, :periode, :prime_net, :prime_total, :commission, :montant_quittance, :solde_quittance, :date_reglement, :date_m, '', 'P', "
+                ":frais_quit, :taxe, :timbre, :cout_attestation, :transport)"
             ),
             {
                 "num_quittance": number, "num_int": payload.num_int.strip(), "code_client": payload.code_client.strip(),
@@ -197,6 +205,8 @@ def create_quittance(payload: QuittanceCreate, db: Session = Depends(get_db)) ->
                 "prime_total": payload.prime_total if payload.prime_total is not None else payload.montant_quittance, "commission": payload.commission,
                 "montant_quittance": payload.montant_quittance, "solde_quittance": payload.solde_quittance,
                 "date_reglement": payload.date_reglement, "date_m": payload.date_m or datetime.now(),
+                "frais_quit": payload.frais_quit, "taxe": payload.taxe, "timbre": payload.timbre,
+                "cout_attestation": payload.cout_attestation, "transport": payload.transport,
             },
         )
         db.commit()
