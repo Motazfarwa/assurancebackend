@@ -340,7 +340,7 @@ def create_police_with_quittance(
                         # As the legacy data: the first quittance of a police falls due on its date d'effet, au
                         # comptant, a quittance de prime ('P', the type Saisir les pièces de règlement lists).
                         "echeance": q.echeance or p.effet,
-                        "periode": q.periode,
+                        "periode": (q.periode or "").strip(),  # '' : sans période until validated (Réception comptant)
                         "prime_net": q.prime_net,
                         "prime_total": q.prime_total,
                         "commission": q.commission,

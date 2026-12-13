@@ -57,7 +57,7 @@ def _term(row: dict[str, Any]) -> str:
 def _rows(db: Session, code: str, piece: str, date_debut: date | None, date_fin: date | None, code_compagnie: int | None,
           tc: str | None = None) -> list[dict[str, Any]]:
     body = unpaid_statement(code_client=code, nom_client="", piece=piece, date_debut=date_debut, date_fin=date_fin, type_client="",
-                            code_compagnie=code_compagnie, mise_en_demeure=False, limit=5000, tc=tc or "", db=db)
+                            code_compagnie=code_compagnie, mise_en_demeure=False, limit=5000, tc=tc or "", debitee="", db=db)
     return body["items"]
 
 

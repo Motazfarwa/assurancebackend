@@ -998,7 +998,12 @@ FINANCIAL_SQL = {
 SELECT 'R' AS ope, r.date_reg_cli::date AS date_op, r.num_reg_cli AS numero, d."Num_Recu" AS ligne,
        TRIM(r.code_client) AS code_client, TRIM(c.nom_client) AS nom_client, TRIM(q.num_int) AS num_police, q.echeance,
        -- T12/2026, C11/2026: the terme or the comptant of which month (a comptant not validated yet has no period: C)
-       TRIM(q.tc) || COALESCE(TRIM(q."Periode"), '') AS tc,
+       -- a quittance the app saved without T/C is a comptant one (it showed nothing); a comptant not validated: "C (non validée)"
+       CASE WHEN q.num_quittance IS NULL THEN NULL ELSE
+         COALESCE(NULLIF(TRIM(q.tc), ''), CASE WHEN UPPER(COALESCE(TRIM(q.type_quittance), '')) <> 'R' THEN 'C' ELSE '' END)
+         || COALESCE(NULLIF(TRIM(q."Periode"), ''),
+                     CASE WHEN COALESCE(NULLIF(TRIM(q.tc), ''), 'C') = 'C' AND UPPER(COALESCE(TRIM(q.type_quittance), '')) <> 'R' THEN ' (non validée)' ELSE '' END)
+       END AS tc,
        q.montant_quittance AS prime, d."Montant" AS reglement,
        CASE WHEN ROW_NUMBER() OVER (PARTITION BY r.num_reg_cli ORDER BY d."Num_Recu") = 1 THEN r.mont_reg_cli END AS total,
        TRIM(r.num_piece) AS num_cheq,

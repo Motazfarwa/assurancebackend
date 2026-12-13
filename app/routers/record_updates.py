@@ -201,7 +201,9 @@ def create_quittance(payload: QuittanceCreate, db: Session = Depends(get_db)) ->
                 "num_quittance": number, "num_int": payload.num_int.strip(), "code_client": payload.code_client.strip(),
                 "code_branche": policy["code_branche"], "date_saisie": payload.date_saisie or datetime.now(),
                 "date_emission": payload.date_emission, "echeance": payload.echeance, "tc": payload.tc,
-                "periode": f"{period_source:%m/%Y}", "prime_net": payload.prime_net,
+                # a comptant quittance gets its période when it is validated in Réception comptant: until then it is
+                # "sans période" ('') and listed there; a terme one keeps the month of its échéance
+                "periode": "" if payload.tc != "T" else f"{period_source:%m/%Y}", "prime_net": payload.prime_net,
                 "prime_total": payload.prime_total if payload.prime_total is not None else payload.montant_quittance, "commission": payload.commission,
                 "montant_quittance": payload.montant_quittance, "solde_quittance": payload.solde_quittance,
                 "date_reglement": payload.date_reglement, "date_m": payload.date_m or datetime.now(),

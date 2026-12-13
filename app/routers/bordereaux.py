@@ -768,7 +768,12 @@ def quittances(
     """Quittances of dbo."TQuittance" of a type (T/C) and period, in the shape of the bordereau lines; an empty period
     gives the quittances whose "Periode" is '' (optionally of one due year). The company is the one of the quittance's
     policy: one company, or a list of them ("1,4,9")."""
-    conditions = ["q.tc = :t", "TRIM(q.\"Periode\") = :p"]
+    # A quittance saved without T/C by the app (a prime, not a ristourne) is a comptant one; a "Periode" left NULL is
+    # "sans période" as well as '' (both were missing from Réception comptant).
+    conditions = [
+        "COALESCE(NULLIF(TRIM(q.tc), ''), CASE WHEN UPPER(COALESCE(TRIM(q.type_quittance), '')) <> 'R' THEN 'C' END) = :t",
+        "COALESCE(TRIM(q.\"Periode\"), '') = :p",
+    ]
     params: dict[str, Any] = {"t": tc, "p": periode}
     if annee is not None and not periode:
         conditions.append("EXTRACT(YEAR FROM q.echeance) = :a")
@@ -808,7 +813,8 @@ def set_quittance_period(payload: QuittancePeriodIn, user: dict[str, Any] = Depe
     result = db.execute(
         text(
             'UPDATE dbo."TQuittance" SET "Periode" = :p, "Update_User" = :u, "Update_Date" = now() '
-            'WHERE TRIM(num_quittance) = :q AND TRIM(num_int) = :n AND tc = \'C\' AND TRIM(COALESCE("Periode", \'\')) = :avant'
+            'WHERE TRIM(num_quittance) = :q AND TRIM(num_int) = :n AND TRIM(COALESCE("Periode", \'\')) = :avant '
+            "AND COALESCE(NULLIF(TRIM(tc), ''), CASE WHEN UPPER(COALESCE(TRIM(type_quittance), '')) <> 'R' THEN 'C' END) = 'C'"
         ),
         {"p": payload.periode, "u": str(user.get("sub", ""))[:20], "q": payload.num_quittance.strip(), "n": payload.num_int.strip(), "avant": payload.avant},
     )
