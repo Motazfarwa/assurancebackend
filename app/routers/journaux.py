@@ -1426,11 +1426,13 @@ FROM (""" + BANK_MOVES_SQL.split("ORDER BY")[0] + """) m
 
 @router.get("/comptes-banque/banques")
 def bank_accounts(db: Session = Depends(get_db)) -> list[dict[str, Any]]:
-    """The agency accounts, those in use first."""
+    """The agency accounts, those in use first. The frais généraux accounts (FGX: Type_Dep 'D' W.J, 'F' M.J) are not
+    listed: they have their own état, in the Frais généraux module."""
     try:
         rows = db.execute(text(
             'SELECT TRIM(code_banque) AS code_banque, TRIM(nom_banque) AS nom_banque, TRIM(num_compte_b) AS num_compte, '
-            'COALESCE("Archive", FALSE) AS archive FROM dbo."TBanque" ORDER BY COALESCE("Archive", FALSE), code_banque'
+            'COALESCE("Archive", FALSE) AS archive FROM dbo."TBanque" '
+            "WHERE COALESCE(TRIM(\"Type_Dep\"), '') NOT IN ('D', 'F') ORDER BY COALESCE(\"Archive\", FALSE), code_banque"
         )).mappings().all()
     except SQLAlchemyError as exc:
         raise _fail(exc) from exc
