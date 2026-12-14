@@ -37,6 +37,15 @@ logger = logging.getLogger(__name__)
 
 # The agency printed at the top of the reports (as src/data/agencyInfo.js of the frontend).
 AGENCY = ["Cabinet d’Assurance Jemmali", "4, Rue Ohod - Mutuelleville", "1082 - Tunis", "Tél : 71 893 000", "Cell : 93 893 000"]
+# Printed under « Total client » (as MEMOIRE_REMARQUE of EtatImpayeModal.js).
+MEMOIRE_RIB = "12456987633254"
+MEMOIRE_REMARQUE = [
+    "Remarque : Nous vous informons que vous avez la possibilité de régler votre/vos prime(s) d’assurance par virement bancaire, "
+    "en utilisant les coordonnées du compte ci-dessous :",
+    f"RIB : {MEMOIRE_RIB}",
+    "Nous vous prions de bien vouloir nous transmettre une copie de l’ordre de virement afin de nous permettre d’identifier votre règlement.",
+    "Nous vous remercions pour votre confiance et restons à votre entière disposition pour tout renseignement complémentaire.",
+]
 EMAIL_RE = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
 
 
@@ -58,7 +67,35 @@ def _rows(db: Session, code: str, piece: str, date_debut: date | None, date_fin:
           tc: str | None = None) -> list[dict[str, Any]]:
     body = unpaid_statement(code_client=code, nom_client="", piece=piece, date_debut=date_debut, date_fin=date_fin, type_client="",
                             code_compagnie=code_compagnie, mise_en_demeure=False, limit=5000, tc=tc or "", debitee="", db=db)
-    return body["items"]
+    return top_company(body["items"])
+
+
+def top_company(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """A client with quittances at several compagnies: the mémoire shows only the compagnie with the highest amount to
+    pay (the first one on a tie), as on screen."""
+    companies: dict[str, list[dict[str, Any]]] = {}
+    for row in rows:
+        companies.setdefault(row.get("nom_compagnie") or "Sans compagnie", []).append(row)
+    if len(companies) < 2:
+        return rows
+    best: list[dict[str, Any]] = []
+    for items in companies.values():
+        if not best or sum(float(r.get("solde") or 0) for r in items) > sum(float(r.get("solde") or 0) for r in best) + 0.0005:
+            best = items
+    return best
+
+
+def _wrap(value: str, width: float, size: float, bold: bool = False) -> list[str]:
+    lines: list[str] = []
+    line = ""
+    for word in value.split():
+        candidate = f"{line} {word}".strip()
+        if line and pdf_width(candidate, size, bold) > width:
+            lines.append(line)
+            line = word
+        else:
+            line = candidate
+    return lines + ([line] if line else [])
 
 
 def _client(db: Session, code: str) -> dict[str, Any]:
@@ -162,6 +199,16 @@ def memoire_pdf(client: dict[str, Any], rows: list[dict[str, Any]]) -> bytes:
         pdf.new_page()
         y = 50
     pdf.text(right, y, f"Total client  {_money(sum(float(r.get('solde') or 0) for r in rows))} TND", 11, bold=True, align="right")
+    y += 26
+    for index, paragraph in enumerate(MEMOIRE_REMARQUE):
+        bold = index == 1  # the RIB
+        for line in _wrap(paragraph, right - left, 9, bold):
+            if y > PAGE_H - 40:
+                pdf.new_page()
+                y = 50
+            pdf.text(left, y, line, 9, bold=bold)
+            y += 12
+        y += 4
     return pdf.output()
 
 
