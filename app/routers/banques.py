@@ -26,8 +26,17 @@ router = APIRouter(prefix="/api/banques", tags=["Gestion des banques"], dependen
 COLUMNS = (
     'TRIM(code_banque) AS code_banque, TRIM(nom_banque) AS nom_banque, TRIM(num_compte_b) AS num_compte_b, '
     'debit_ini, credit_ini, date_ini, debit, credit, date_maj, code_devise, "Code_Compagnie" AS code_compagnie, '
-    '"Type_Dep" AS type_dep, COALESCE("Archive", FALSE) AS archive'
+    '"Type_Dep" AS type_dep, COALESCE("Archive", FALSE) AS archive, '
+    'TRIM(nom_proprietaire) AS nom_proprietaire, TRIM(prenom_proprietaire) AS prenom_proprietaire'
 )
+
+
+def ensure_proprietaire_columns(db: Session) -> None:
+    """Nom / prénom of the account's propriétaire (the bénéficiaire printed under the RIB of the mémoire de règlement):
+    app columns, added the first time they are needed."""
+    db.execute(text('ALTER TABLE dbo."TBanque" ADD COLUMN IF NOT EXISTS nom_proprietaire varchar(60), '
+                    'ADD COLUMN IF NOT EXISTS prenom_proprietaire varchar(60)'))
+    db.commit()
 # Tables whose rows point to an account: such an account is archived, not deleted.
 USED_IN = (("TRegCli", "règlements clients"), ("TDepense", "dépenses"))
 
@@ -41,6 +50,8 @@ class BanqueIn(BaseModel):
     type_dep: Literal["T", "D", "F"] = "T"
     code_compagnie: int | None = None
     archive: bool = False
+    nom_proprietaire: str | None = Field(default=None, max_length=60)
+    prenom_proprietaire: str | None = Field(default=None, max_length=60)
 
 
 def _plain(row: Any) -> dict[str, Any]:
@@ -48,6 +59,7 @@ def _plain(row: Any) -> dict[str, Any]:
 
 
 def _get(db: Session, code: str) -> dict[str, Any] | None:
+    ensure_proprietaire_columns(db)
     row = db.execute(text(f'SELECT {COLUMNS} FROM dbo."TBanque" WHERE TRIM(code_banque) = :c'), {"c": code.strip()}).mappings().first()
     return _plain(row) if row else None
 
@@ -67,11 +79,14 @@ def _values(payload: BanqueIn, db: Session) -> dict[str, Any]:
         "type_dep": payload.type_dep,
         "company": company or 0,
         "archive": payload.archive,
+        "nom_prop": (payload.nom_proprietaire or "").strip().upper() or None,
+        "prenom_prop": (payload.prenom_proprietaire or "").strip().upper() or None,
     }
 
 
 @router.get("")
 def list_banques(db: Session = Depends(get_db)) -> list[dict[str, Any]]:
+    ensure_proprietaire_columns(db)
     rows = db.execute(text(f'SELECT {COLUMNS} FROM dbo."TBanque" ORDER BY COALESCE("Archive", FALSE), code_banque')).mappings().all()
     return [_plain(row) for row in rows]
 
@@ -86,8 +101,8 @@ def create_banque(payload: BanqueIn, db: Session = Depends(get_db)) -> dict[str,
         db.execute(
             text(
                 'INSERT INTO dbo."TBanque" (code_banque, nom_banque, num_compte_b, debit_ini, credit_ini, date_ini, debit, credit, date_maj, '
-                'code_devise, "Code_Compagnie", "Type_Dep", "Archive") '
-                'VALUES (:code, :nom, :num, 0, :credit_ini, :date_ini, 0, 0, :date_ini, 0, :company, :type_dep, :archive)'
+                'code_devise, "Code_Compagnie", "Type_Dep", "Archive", nom_proprietaire, prenom_proprietaire) '
+                'VALUES (:code, :nom, :num, 0, :credit_ini, :date_ini, 0, 0, :date_ini, 0, :company, :type_dep, :archive, :nom_prop, :prenom_prop)'
             ),
             {"code": code, **values},
         )
@@ -109,7 +124,8 @@ def update_banque(code: str, payload: BanqueIn, db: Session = Depends(get_db)) -
         db.execute(
             text(
                 'UPDATE dbo."TBanque" SET nom_banque = :nom, num_compte_b = :num, credit_ini = :credit_ini, date_ini = :date_ini, '
-                '"Code_Compagnie" = :company, "Type_Dep" = :type_dep, "Archive" = :archive WHERE TRIM(code_banque) = :code'
+                '"Code_Compagnie" = :company, "Type_Dep" = :type_dep, "Archive" = :archive, '
+                'nom_proprietaire = :nom_prop, prenom_proprietaire = :prenom_prop WHERE TRIM(code_banque) = :code'
             ),
             {"code": code.strip(), **values},
         )

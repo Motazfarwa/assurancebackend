@@ -30,6 +30,7 @@ from app import whatsapp_robot
 from app.agences import AGENCES, agence_of_user, email_sender
 from app.database import get_db
 from app.pdf_simple import PAGE_H, PAGE_W, Pdf, fit, text_width as pdf_width
+from app.routers.banques import ensure_proprietaire_columns
 from app.routers.impayes import unpaid_statement
 
 router = APIRouter(prefix="/api/impayes-agence/memoire", tags=["Mémoire de règlement"], dependencies=[Depends(require_current_user)])
@@ -131,27 +132,37 @@ def contacts_of(client: dict[str, Any]) -> dict[str, list[str]]:
         digits = re.sub(r"\D", "", value)
         if len(digits) >= 8 and digits not in (re.sub(r"\D", "", p) for p in phones):
             phones.append(value)
-    # The canal of the client's file (Type d'envoi); a client without one: WhatsApp when a number is stored, else email
-    # when an address is, else WhatsApp (its number is then typed).
+    # The canal of the client's file (Type d'envoi). A client without one: a société by email, a particulier by
+    # WhatsApp; when the file has no contact for that canal, the other one if it has (else that canal, typed by hand).
     chosen = str(client.get("type_envoi") or "").strip().lower()
-    canal = chosen if chosen in ("email", "whatsapp") else ("whatsapp" if phones or not emails else "email")
-    return {"emails": emails, "telephones": phones, "type_envoi": chosen or None, "canal": canal}
+    societe = str(client.get("Type_Client") or client.get("type_client") or "").strip().upper() == "S"
+    if chosen in ("email", "whatsapp"):
+        canal = chosen
+    elif societe:
+        canal = "email" if emails or not phones else "whatsapp"
+    else:
+        canal = "whatsapp" if phones or not emails else "email"
+    return {"emails": emails, "telephones": phones, "type_envoi": chosen or None, "canal": canal,
+            "type_client": "S" if societe else "P"}
 
 
-def company_rib(db: Session, rows: list[dict[str, Any]]) -> str:
-    """The RIB printed on the mémoire: the N° compte bancaire of the active technique account (Type_Dep 'T') of the
-    mémoire's compagnie in « Gestion des banques » (TBanque); '' when there is none (the virement note is then left out)."""
+def company_rib(db: Session, rows: list[dict[str, Any]]) -> dict[str, str]:
+    """The account printed on the mémoire: the N° compte bancaire (rib) and the propriétaire (beneficiaire: prénom nom)
+    of the active technique account (Type_Dep 'T') of the mémoire's compagnie in « Gestion des banques » (TBanque);
+    an empty rib when there is none (the virement note is then left out)."""
     company = next((row.get("code_compagnie") for row in rows if row.get("code_compagnie") is not None), None)
     if company is None:
-        return ""
-    value = db.execute(text(
-        f'SELECT TRIM(num_compte_b) FROM "{settings.db_schema}"."TBanque" '
+        return {"rib": "", "beneficiaire": ""}
+    ensure_proprietaire_columns(db)
+    row = db.execute(text(
+        f'SELECT TRIM(num_compte_b) AS rib, TRIM(CONCAT_WS(\' \', NULLIF(TRIM(prenom_proprietaire), \'\'), NULLIF(TRIM(nom_proprietaire), \'\'))) AS beneficiaire '
+        f'FROM "{settings.db_schema}"."TBanque" '
         'WHERE "Code_Compagnie" = :c AND COALESCE("Archive", FALSE) = FALSE AND COALESCE(NULLIF(TRIM("Type_Dep"), \'\'), \'T\') = \'T\' '
-        "AND COALESCE(TRIM(num_compte_b), '') <> '' ORDER BY code_banque LIMIT 1"), {"c": company}).scalar()
-    return value or ""
+        "AND COALESCE(TRIM(num_compte_b), '') <> '' ORDER BY code_banque LIMIT 1"), {"c": company}).mappings().first()
+    return {"rib": (row or {}).get("rib") or "", "beneficiaire": (row or {}).get("beneficiaire") or ""}
 
 
-def memoire_pdf(client: dict[str, Any], rows: list[dict[str, Any]], rib: str = "") -> bytes:
+def memoire_pdf(client: dict[str, Any], rows: list[dict[str, Any]], account: dict[str, str] | None = None) -> bytes:
     """The Mémoire de règlement as on screen: the agency, the client, its unpaid quittances by compagnie, the totals."""
     pdf = Pdf()
     left, right = 40, PAGE_W - 40
@@ -212,6 +223,8 @@ def memoire_pdf(client: dict[str, Any], rows: list[dict[str, Any]], rib: str = "
         pdf.new_page()
         y = 50
     pdf.text(right, y, f"Total client  {_money(sum(float(r.get('solde') or 0) for r in rows))} TND", 11, bold=True, align="right")
+    rib = (account or {}).get("rib") or ""
+    beneficiaire = (account or {}).get("beneficiaire") or ""
     if not rib:  # no account of the compagnie in Gestion des banques: no virement note (no RIB made up)
         return pdf.output()
     y += 18
@@ -221,7 +234,7 @@ def memoire_pdf(client: dict[str, Any], rows: list[dict[str, Any]], rib: str = "
     lead = _wrap(MEMOIRE_REMARQUE[0], right - left - 20, size, True)
     request = _wrap(MEMOIRE_REMARQUE[2], right - left - 20, size, True)
     thanks = _wrap(MEMOIRE_REMARQUE[3], right - left - 20, size)
-    height = 12 + step * len(lead) + 24 + step * len(request) + 2 + step * len(thanks) + 2
+    height = 12 + step * len(lead) + 24 + (step + 2 if beneficiaire else 0) + step * len(request) + 2 + step * len(thanks) + 2
     if y + height > PAGE_H - 30:
         pdf.new_page()
         y = 50
@@ -236,6 +249,10 @@ def memoire_pdf(client: dict[str, Any], rows: list[dict[str, Any]], rib: str = "
     pdf.text(left + 17, y + 9, "RIB", 6.5, bold=True, color=(0.36, 0.42, 0.45))
     pdf.text(left + 17 + pdf_width("RIB", 6.5, True) + 7, y + 9.5, rib, 9, bold=True)
     y += 24
+    if beneficiaire:
+        pdf.text(left + 10, y, "Bénéficiaire :", size, color=(0.36, 0.42, 0.45))
+        pdf.text(left + 10 + pdf_width("Bénéficiaire :", size) + 5, y, beneficiaire, size + 0.5, bold=True)
+        y += step + 2
     for line in request:
         pdf.text(left + 10, y, line, size, bold=True)
         y += step
