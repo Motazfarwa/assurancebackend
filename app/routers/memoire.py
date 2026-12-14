@@ -94,7 +94,11 @@ def contacts_of(client: dict[str, Any]) -> dict[str, list[str]]:
         digits = re.sub(r"\D", "", value)
         if len(digits) >= 8 and digits not in (re.sub(r"\D", "", p) for p in phones):
             phones.append(value)
-    return {"emails": emails, "telephones": phones}
+    # The canal of the client's file (Type d'envoi); a client without one: WhatsApp when a number is stored, else email
+    # when an address is, else WhatsApp (its number is then typed).
+    chosen = str(client.get("type_envoi") or "").strip().lower()
+    canal = chosen if chosen in ("email", "whatsapp") else ("whatsapp" if phones or not emails else "email")
+    return {"emails": emails, "telephones": phones, "type_envoi": chosen or None, "canal": canal}
 
 
 def memoire_pdf(client: dict[str, Any], rows: list[dict[str, Any]]) -> bytes:
