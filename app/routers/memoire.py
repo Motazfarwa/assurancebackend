@@ -37,12 +37,12 @@ logger = logging.getLogger(__name__)
 
 # The agency printed at the top of the reports (as src/data/agencyInfo.js of the frontend).
 AGENCY = ["Cabinet d’Assurance Jemmali", "4, Rue Ohod - Mutuelleville", "1082 - Tunis", "Tél : 71 893 000", "Cell : 93 893 000"]
-# Printed under « Total client » (as MEMOIRE_REMARQUE of EtatImpayeModal.js).
-MEMOIRE_RIB = "12456987633254"
+# Printed under « Total client » (as MEMOIRE_REMARQUE of EtatImpayeModal.js), with the RIB of the compagnie's account
+# in « Gestion des banques » (company_rib).
 MEMOIRE_REMARQUE = [
     "Nous vous informons que vous avez la possibilité de régler votre/vos prime(s) d’assurance par virement bancaire, "
     "en utilisant les coordonnées du compte ci-dessous :",
-    f"RIB : {MEMOIRE_RIB}",
+    "RIB",
     "Nous vous prions de bien vouloir nous transmettre une copie de l’ordre de virement afin de nous permettre d’identifier votre règlement.",
     "Nous vous remercions pour votre confiance et restons à votre entière disposition pour tout renseignement complémentaire.",
 ]
@@ -138,7 +138,20 @@ def contacts_of(client: dict[str, Any]) -> dict[str, list[str]]:
     return {"emails": emails, "telephones": phones, "type_envoi": chosen or None, "canal": canal}
 
 
-def memoire_pdf(client: dict[str, Any], rows: list[dict[str, Any]]) -> bytes:
+def company_rib(db: Session, rows: list[dict[str, Any]]) -> str:
+    """The RIB printed on the mémoire: the N° compte bancaire of the active technique account (Type_Dep 'T') of the
+    mémoire's compagnie in « Gestion des banques » (TBanque); '' when there is none (the virement note is then left out)."""
+    company = next((row.get("code_compagnie") for row in rows if row.get("code_compagnie") is not None), None)
+    if company is None:
+        return ""
+    value = db.execute(text(
+        f'SELECT TRIM(num_compte_b) FROM "{settings.db_schema}"."TBanque" '
+        'WHERE "Code_Compagnie" = :c AND COALESCE("Archive", FALSE) = FALSE AND COALESCE(NULLIF(TRIM("Type_Dep"), \'\'), \'T\') = \'T\' '
+        "AND COALESCE(TRIM(num_compte_b), '') <> '' ORDER BY code_banque LIMIT 1"), {"c": company}).scalar()
+    return value or ""
+
+
+def memoire_pdf(client: dict[str, Any], rows: list[dict[str, Any]], rib: str = "") -> bytes:
     """The Mémoire de règlement as on screen: the agency, the client, its unpaid quittances by compagnie, the totals."""
     pdf = Pdf()
     left, right = 40, PAGE_W - 40
@@ -199,6 +212,8 @@ def memoire_pdf(client: dict[str, Any], rows: list[dict[str, Any]]) -> bytes:
         pdf.new_page()
         y = 50
     pdf.text(right, y, f"Total client  {_money(sum(float(r.get('solde') or 0) for r in rows))} TND", 11, bold=True, align="right")
+    if not rib:  # no account of the compagnie in Gestion des banques: no virement note (no RIB made up)
+        return pdf.output()
     y += 18
     # The virement note, small under the totals: framed, the first sentence in bold, the RIB in its own box, the request
     # for the ordre de virement in bold, then the thanks.
@@ -216,10 +231,10 @@ def memoire_pdf(client: dict[str, Any], rows: list[dict[str, Any]]) -> bytes:
     for line in lead:
         pdf.text(left + 10, y, line, size, bold=True)
         y += step
-    rib_width = pdf_width(MEMOIRE_RIB, 9, True) + pdf_width("RIB", 6.5, True) + 24
+    rib_width = pdf_width(rib, 9, True) + pdf_width("RIB", 6.5, True) + 24
     pdf.box(left + 10, y - 2, rib_width, 16, fill=(1, 1, 1), stroke=0.4)
     pdf.text(left + 17, y + 9, "RIB", 6.5, bold=True, color=(0.36, 0.42, 0.45))
-    pdf.text(left + 17 + pdf_width("RIB", 6.5, True) + 7, y + 9.5, MEMOIRE_RIB, 9, bold=True)
+    pdf.text(left + 17 + pdf_width("RIB", 6.5, True) + 7, y + 9.5, rib, 9, bold=True)
     y += 24
     for line in request:
         pdf.text(left + 10, y, line, size, bold=True)
@@ -296,7 +311,7 @@ def memoire_download(
     code = code_client.strip()
     client = _client(db, code)
     rows = _rows(db, code, piece, date_debut, date_fin, code_compagnie, tc)
-    return Response(memoire_pdf(client, rows), media_type="application/pdf",
+    return Response(memoire_pdf(client, rows, company_rib(db, rows)), media_type="application/pdf",
                     headers={"Content-Disposition": f'attachment; filename="{_file_name(code)}"'})
 
 
@@ -396,7 +411,7 @@ def send_memoire(code_client: str, payload: Envoi, user: dict[str, Any] = Depend
     rows = _rows(db, code, payload.piece, payload.date_debut, payload.date_fin, payload.code_compagnie, payload.tc)
     if not rows:
         raise HTTPException(status_code=422, detail="Aucune quittance impayée : il n’y a pas de mémoire de règlement à envoyer.")
-    pdf, name = memoire_pdf(client, rows), _file_name(code)
+    pdf, name = memoire_pdf(client, rows, company_rib(db, rows)), _file_name(code)
     to = payload.destinataire.strip()
     if payload.canal == "email":
         if not EMAIL_RE.match(to):
