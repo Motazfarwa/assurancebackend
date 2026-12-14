@@ -199,34 +199,35 @@ def memoire_pdf(client: dict[str, Any], rows: list[dict[str, Any]]) -> bytes:
         pdf.new_page()
         y = 50
     pdf.text(right, y, f"Total client  {_money(sum(float(r.get('solde') or 0) for r in rows))} TND", 11, bold=True, align="right")
-    y += 22
-    # The virement note: framed, the first sentence in bold, the RIB in its own box, the request for the ordre de virement
-    # in bold, then the thanks.
-    lead = _wrap(MEMOIRE_REMARQUE[0], right - left - 24, 9, True)
-    request = _wrap(MEMOIRE_REMARQUE[2], right - left - 24, 9, True)
-    thanks = _wrap(MEMOIRE_REMARQUE[3], right - left - 24, 9)
-    height = 14 + 12 * len(lead) + 34 + 12 * len(request) + 4 + 12 * len(thanks) + 6
+    y += 18
+    # The virement note, small under the totals: framed, the first sentence in bold, the RIB in its own box, the request
+    # for the ordre de virement in bold, then the thanks.
+    size, step = 7.5, 10
+    lead = _wrap(MEMOIRE_REMARQUE[0], right - left - 20, size, True)
+    request = _wrap(MEMOIRE_REMARQUE[2], right - left - 20, size, True)
+    thanks = _wrap(MEMOIRE_REMARQUE[3], right - left - 20, size)
+    height = 12 + step * len(lead) + 24 + step * len(request) + 2 + step * len(thanks) + 2
     if y + height > PAGE_H - 30:
         pdf.new_page()
         y = 50
-    pdf.box(left, y, right - left, height, fill=(0.97, 0.98, 0.98), stroke=0.75)
-    pdf.box(left, y, 3, height, fill=(0.11, 0.48, 0.44), stroke=None)
-    y += 16
+    pdf.box(left, y, right - left, height, fill=(0.975, 0.985, 0.985), stroke=0.8)
+    pdf.box(left, y, 2.5, height, fill=(0.11, 0.48, 0.44), stroke=None)
+    y += 12
     for line in lead:
-        pdf.text(left + 12, y, line, 9, bold=True)
-        y += 12
-    rib_width = pdf_width(MEMOIRE_RIB, 11, True) + pdf_width("RIB", 8, True) + 34
-    pdf.box(left + 12, y, rib_width, 22, fill=(1, 1, 1), stroke=0.3)
-    pdf.text(left + 22, y + 15, "RIB", 8, bold=True, color=(0.36, 0.42, 0.45))
-    pdf.text(left + 22 + pdf_width("RIB", 8, True) + 10, y + 15, MEMOIRE_RIB, 11, bold=True)
-    y += 34
+        pdf.text(left + 10, y, line, size, bold=True)
+        y += step
+    rib_width = pdf_width(MEMOIRE_RIB, 9, True) + pdf_width("RIB", 6.5, True) + 24
+    pdf.box(left + 10, y - 2, rib_width, 16, fill=(1, 1, 1), stroke=0.4)
+    pdf.text(left + 17, y + 9, "RIB", 6.5, bold=True, color=(0.36, 0.42, 0.45))
+    pdf.text(left + 17 + pdf_width("RIB", 6.5, True) + 7, y + 9.5, MEMOIRE_RIB, 9, bold=True)
+    y += 24
     for line in request:
-        pdf.text(left + 12, y, line, 9, bold=True)
-        y += 12
-    y += 4
+        pdf.text(left + 10, y, line, size, bold=True)
+        y += step
+    y += 2
     for line in thanks:
-        pdf.text(left + 12, y, line, 9)
-        y += 12
+        pdf.text(left + 10, y, line, size)
+        y += step
     return pdf.output()
 
 
