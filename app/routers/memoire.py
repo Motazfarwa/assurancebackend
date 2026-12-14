@@ -40,7 +40,7 @@ AGENCY = ["Cabinet d’Assurance Jemmali", "4, Rue Ohod - Mutuelleville", "1082 
 # Printed under « Total client » (as MEMOIRE_REMARQUE of EtatImpayeModal.js).
 MEMOIRE_RIB = "12456987633254"
 MEMOIRE_REMARQUE = [
-    "Remarque : Nous vous informons que vous avez la possibilité de régler votre/vos prime(s) d’assurance par virement bancaire, "
+    "Nous vous informons que vous avez la possibilité de régler votre/vos prime(s) d’assurance par virement bancaire, "
     "en utilisant les coordonnées du compte ci-dessous :",
     f"RIB : {MEMOIRE_RIB}",
     "Nous vous prions de bien vouloir nous transmettre une copie de l’ordre de virement afin de nous permettre d’identifier votre règlement.",
@@ -199,16 +199,34 @@ def memoire_pdf(client: dict[str, Any], rows: list[dict[str, Any]]) -> bytes:
         pdf.new_page()
         y = 50
     pdf.text(right, y, f"Total client  {_money(sum(float(r.get('solde') or 0) for r in rows))} TND", 11, bold=True, align="right")
-    y += 26
-    for index, paragraph in enumerate(MEMOIRE_REMARQUE):
-        bold = index == 1  # the RIB
-        for line in _wrap(paragraph, right - left, 9, bold):
-            if y > PAGE_H - 40:
-                pdf.new_page()
-                y = 50
-            pdf.text(left, y, line, 9, bold=bold)
-            y += 12
-        y += 4
+    y += 22
+    # The virement note: framed, the first sentence in bold, the RIB in its own box, the request for the ordre de virement
+    # in bold, then the thanks.
+    lead = _wrap(MEMOIRE_REMARQUE[0], right - left - 24, 9, True)
+    request = _wrap(MEMOIRE_REMARQUE[2], right - left - 24, 9, True)
+    thanks = _wrap(MEMOIRE_REMARQUE[3], right - left - 24, 9)
+    height = 14 + 12 * len(lead) + 34 + 12 * len(request) + 4 + 12 * len(thanks) + 6
+    if y + height > PAGE_H - 30:
+        pdf.new_page()
+        y = 50
+    pdf.box(left, y, right - left, height, fill=(0.97, 0.98, 0.98), stroke=0.75)
+    pdf.box(left, y, 3, height, fill=(0.11, 0.48, 0.44), stroke=None)
+    y += 16
+    for line in lead:
+        pdf.text(left + 12, y, line, 9, bold=True)
+        y += 12
+    rib_width = pdf_width(MEMOIRE_RIB, 11, True) + pdf_width("RIB", 8, True) + 34
+    pdf.box(left + 12, y, rib_width, 22, fill=(1, 1, 1), stroke=0.3)
+    pdf.text(left + 22, y + 15, "RIB", 8, bold=True, color=(0.36, 0.42, 0.45))
+    pdf.text(left + 22 + pdf_width("RIB", 8, True) + 10, y + 15, MEMOIRE_RIB, 11, bold=True)
+    y += 34
+    for line in request:
+        pdf.text(left + 12, y, line, 9, bold=True)
+        y += 12
+    y += 4
+    for line in thanks:
+        pdf.text(left + 12, y, line, 9)
+        y += 12
     return pdf.output()
 
 
