@@ -778,6 +778,10 @@ def quittances(
         "COALESCE(NULLIF(UPPER(TRIM(q.type_quittance)), ''), 'P') IN ('P', 'R')",
     ]
     params: dict[str, Any] = {"t": tc, "p": periode}
+    if not periode:
+        # a ristourne already settled has nothing left to receive: the legacy RECEPTION COMPTANT does not list it (the
+        # ones of 2023-2024 were saved with TC 'C' and never got a period). The settled primes stay, as in the legacy.
+        conditions.append("(COALESCE(TRIM(q.type_quittance), '') <> 'R' OR ABS(COALESCE(q.solde_quittance, 0)) >= 0.0005)")
     if annee is not None and not periode:
         conditions.append("EXTRACT(YEAR FROM q.echeance) = :a")
         params["a"] = annee
