@@ -191,6 +191,13 @@ class QuittanceCreate(BaseModel):
     solde_quittance: float | None = None
     date_reglement: datetime | None = None
     date_m: datetime | None = None
+    # the other fields of the legacy entry form: P prime / R ristourne, N° attestation, T.N.E., RE, avenant ('O' / 'N')
+    type_quittance: str = Field(default="P", pattern="^[PR]$")
+    num_attestation: str | None = Field(default=None, max_length=50)
+    observation: str | None = Field(default=None, max_length=50)
+    tne: bool = False
+    re: bool = False
+    avenant: bool = False
 
 
 @router.post("/quittances", status_code=201)
@@ -213,10 +220,10 @@ def create_quittance(payload: QuittanceCreate, db: Session = Depends(get_db)) ->
             text(
                 'INSERT INTO dbo."TQuittance" (num_quittance, num_int, code_client, code_branche, date_saisie, date_emission, echeance, '
                 'tc, "Periode", prime_net, prime_total, commission, montant_quittance, solde_quittance, "Date_Reglement", "Date_M", observation, type_quittance, '
-                'frais_quit, "Taxe", timbre, cout_attestation, transport) '
+                'frais_quit, "Taxe", timbre, cout_attestation, transport, "Num_Attestation", "TNE", "RE", "AV") '
                 "VALUES (:num_quittance, :num_int, :code_client, :code_branche, :date_saisie, :date_emission, :echeance, "
-                ":tc, :periode, :prime_net, :prime_total, :commission, :montant_quittance, :solde_quittance, :date_reglement, :date_m, '', 'P', "
-                ":frais_quit, :taxe, :timbre, :cout_attestation, :transport)"
+                ":tc, :periode, :prime_net, :prime_total, :commission, :montant_quittance, :solde_quittance, :date_reglement, :date_m, :observation, :type_quittance, "
+                ":frais_quit, :taxe, :timbre, :cout_attestation, :transport, :num_attestation, :tne, :re, :avenant)"
             ),
             {
                 "num_quittance": number, "num_int": payload.num_int.strip(), "code_client": payload.code_client.strip(),
@@ -230,6 +237,9 @@ def create_quittance(payload: QuittanceCreate, db: Session = Depends(get_db)) ->
                 "date_reglement": payload.date_reglement, "date_m": payload.date_m or datetime.now(),
                 "frais_quit": payload.frais_quit, "taxe": payload.taxe, "timbre": payload.timbre,
                 "cout_attestation": payload.cout_attestation, "transport": payload.transport,
+                "observation": (payload.observation or "").strip(), "type_quittance": payload.type_quittance,
+                "num_attestation": (payload.num_attestation or "").strip(),
+                "tne": "O" if payload.tne else "N", "re": "O" if payload.re else "N", "avenant": "O" if payload.avenant else "N",
             },
         )
         db.commit()

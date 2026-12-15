@@ -71,6 +71,11 @@ class QuittanceCreate(BaseModel):
     num_attestation: Optional[str] = None
     observation: str = ""
     type_quittance: Optional[str] = None
+    # typed on the form; automatic when empty
+    num_quittance: Optional[str] = Field(default=None, max_length=15)
+    tne: bool = False
+    re: bool = False
+    avenant: bool = False
 
 
 class GarantiesCreate(BaseModel):

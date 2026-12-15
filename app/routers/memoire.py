@@ -146,20 +146,29 @@ def contacts_of(client: dict[str, Any]) -> dict[str, list[str]]:
             "type_client": "S" if societe else "P"}
 
 
+def bank_name(rib: str, label: str) -> str:
+    """« Attijari Bank » only for an account held there (its name in Gestion des banques, or a RIB starting with 04, the
+    code of Attijari), as bankName of EtatImpayeModal.js: the compte ASTREE is at the ATB, the line is then left out."""
+    digits = re.sub(r"\D", "", rib or "")
+    return "Attijari Bank" if "ATTIJ" in (label or "").upper() or (len(digits) == 20 and digits.startswith("04")) else ""
+
+
 def company_rib(db: Session, rows: list[dict[str, Any]]) -> dict[str, str]:
     """The account printed on the mémoire: the N° compte bancaire (rib) and the propriétaire (beneficiaire: prénom nom)
     of the active technique account (Type_Dep 'T') of the mémoire's compagnie in « Gestion des banques » (TBanque);
     an empty rib when there is none (the virement note is then left out)."""
     company = next((row.get("code_compagnie") for row in rows if row.get("code_compagnie") is not None), None)
     if company is None:
-        return {"rib": "", "beneficiaire": ""}
+        return {"rib": "", "beneficiaire": "", "banque": ""}
     ensure_proprietaire_columns(db)
     row = db.execute(text(
-        f'SELECT TRIM(num_compte_b) AS rib, TRIM(CONCAT_WS(\' \', NULLIF(TRIM(prenom_proprietaire), \'\'), NULLIF(TRIM(nom_proprietaire), \'\'))) AS beneficiaire '
+        f'SELECT TRIM(num_compte_b) AS rib, TRIM(CONCAT_WS(\' \', NULLIF(TRIM(prenom_proprietaire), \'\'), NULLIF(TRIM(nom_proprietaire), \'\'))) AS beneficiaire, '
+        f'CONCAT_WS(\' \', code_banque, nom_banque) AS label '
         f'FROM "{settings.db_schema}"."TBanque" '
         'WHERE "Code_Compagnie" = :c AND COALESCE("Archive", FALSE) = FALSE AND COALESCE(NULLIF(TRIM("Type_Dep"), \'\'), \'T\') = \'T\' '
         "AND COALESCE(TRIM(num_compte_b), '') <> '' ORDER BY code_banque LIMIT 1"), {"c": company}).mappings().first()
-    return {"rib": (row or {}).get("rib") or "", "beneficiaire": (row or {}).get("beneficiaire") or ""}
+    rib = (row or {}).get("rib") or ""
+    return {"rib": rib, "beneficiaire": (row or {}).get("beneficiaire") or "", "banque": bank_name(rib, (row or {}).get("label") or "") if rib else ""}
 
 
 def memoire_pdf(client: dict[str, Any], rows: list[dict[str, Any]], account: dict[str, str] | None = None) -> bytes:
@@ -228,12 +237,12 @@ def memoire_pdf(client: dict[str, Any], rows: list[dict[str, Any]], account: dic
     if not rib:  # no account of the compagnie in Gestion des banques: no virement note (no RIB made up)
         return pdf.output()
     y += 18
-    # The virement note, small under the totals: framed, the first sentence in bold, the RIB in its own box, the request
-    # for the ordre de virement in bold, then the thanks.
+    # The virement note, small under the totals: framed, all in bold: the first sentence, the agency and its bank,
+    # the RIB in its own box, the bénéficiaire, the request for the ordre de virement, then the thanks.
     size, step = 7.5, 10
-    lead = _wrap(MEMOIRE_REMARQUE[0], right - left - 20, size, True)
+    lead = _wrap(MEMOIRE_REMARQUE[0], right - left - 20, size, True) + ["Assurance Jemmali"] + ([account["banque"]] if (account or {}).get("banque") else [])
     request = _wrap(MEMOIRE_REMARQUE[2], right - left - 20, size, True)
-    thanks = _wrap(MEMOIRE_REMARQUE[3], right - left - 20, size)
+    thanks = _wrap(MEMOIRE_REMARQUE[3], right - left - 20, size, True)
     height = 12 + step * len(lead) + 24 + (step + 2 if beneficiaire else 0) + step * len(request) + 2 + step * len(thanks) + 2
     if y + height > PAGE_H - 30:
         pdf.new_page()
@@ -250,15 +259,15 @@ def memoire_pdf(client: dict[str, Any], rows: list[dict[str, Any]], account: dic
     pdf.text(left + 17 + pdf_width("RIB", 6.5, True) + 7, y + 9.5, rib, 9, bold=True)
     y += 24
     if beneficiaire:
-        pdf.text(left + 10, y, "Bénéficiaire :", size, color=(0.36, 0.42, 0.45))
-        pdf.text(left + 10 + pdf_width("Bénéficiaire :", size) + 5, y, beneficiaire, size + 0.5, bold=True)
+        pdf.text(left + 10, y, "Bénéficiaire :", size, bold=True)
+        pdf.text(left + 10 + pdf_width("Bénéficiaire :", size, True) + 5, y, beneficiaire, size + 0.5, bold=True)
         y += step + 2
     for line in request:
         pdf.text(left + 10, y, line, size, bold=True)
         y += step
     y += 2
     for line in thanks:
-        pdf.text(left + 10, y, line, size)
+        pdf.text(left + 10, y, line, size, bold=True)
         y += step
     return pdf.output()
 

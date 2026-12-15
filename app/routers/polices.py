@@ -219,6 +219,11 @@ def create_police_with_quittance(
                 {"pattern": f"^{day_prefix}[0-9]{{6}}$"},
             ).scalar_one()
             receipt_id = f"{day_prefix}{last_receipt + 1:06d}"
+            typed_receipt = (payload.quittance.num_quittance or "").strip() if payload.quittance else ""
+            if typed_receipt:
+                if conn.execute(text('SELECT 1 FROM dbo."TQuittance" WHERE TRIM(num_quittance) = :n LIMIT 1'), {"n": typed_receipt}).first():
+                    raise HTTPException(status_code=409, detail=f"Le numéro de quittance {typed_receipt} existe déjà.")
+                receipt_id = typed_receipt
 
             conn.execute(
                 text("""
@@ -332,7 +337,8 @@ def create_police_with_quittance(
                             "Taxe", timbre,
                             cout_attestation, transport,
                             frais_quit, "Num_Attestation",
-                            observation, type_quittance, tc
+                            observation, type_quittance, tc,
+                            "TNE", "RE", "AV"
                         )
                         VALUES (
                             :num_quittance, :num_int,
@@ -345,7 +351,8 @@ def create_police_with_quittance(
                             :taxe, :timbre,
                             :cout_attestation, :transport,
                             :frais_quit, :num_attestation,
-                            :observation, :type_quittance, :tc
+                            :observation, :type_quittance, :tc,
+                            :tne, :re, :avenant
                         )
                     """),
                     {
@@ -374,6 +381,9 @@ def create_police_with_quittance(
                         "observation": q.observation,
                         "type_quittance": (q.type_quittance or "").strip() or "P",
                         "tc": "C",
+                        "tne": "O" if q.tne else "N",
+                        "re": "O" if q.re else "N",
+                        "avenant": "O" if q.avenant else "N",
                     }
                 )
 
