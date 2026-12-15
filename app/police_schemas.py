@@ -1,6 +1,6 @@
 
 from datetime import date, datetime
-from typing import Optional
+from typing import Literal, Optional
 from pydantic import BaseModel, Field, ConfigDict
 
 
@@ -102,9 +102,14 @@ class RevalorisationCreate(BaseModel):
     date_envoi: Optional[date] = None
 
 
+# The garanties ticked under Tous risques / Dommages cumulés, each with its montant (None: ticked without one).
+DommagesGarantie = Literal["collision", "acc_conducteur", "securite_passager", "incendie_emeutes", "force_nature", "autre"]
+
+
 class PoliceWithQuittanceCreate(BaseModel):
     police: PoliceCreate
     quittance: Optional[QuittanceCreate] = None  # none for a police flotte: each vehicle has its own quittance
     garanties: Optional[GarantiesCreate] = None
     carte_verte: Optional[CarteVerteCreate] = None
     revalorisation: Optional[RevalorisationCreate] = None
+    dommages_cumules: Optional[dict[DommagesGarantie, Optional[float]]] = None

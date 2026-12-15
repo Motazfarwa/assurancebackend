@@ -1,4 +1,5 @@
 
+import json
 import os
 import re
 from datetime import date, datetime, timedelta
@@ -36,6 +37,20 @@ GARANTIES_DDL = """
         remarquage numeric(14, 3)
     )
 """
+
+
+# The garanties ticked under Tous risques / Dommages cumulés with their montants, e.g. {"collision": 50000, "autre": null}.
+# A row without garantie: the cover was chosen, nothing ticked under it.
+DOMMAGES_DDL = """
+    CREATE TABLE IF NOT EXISTS dbo."TPoliceDommages" (
+        num_int character varying(20) PRIMARY KEY,
+        garanties jsonb NOT NULL
+    )
+"""
+DOMMAGES_UPSERT = (
+    'INSERT INTO dbo."TPoliceDommages" (num_int, garanties) VALUES (:num_int, CAST(:garanties AS jsonb)) '
+    'ON CONFLICT (num_int) DO UPDATE SET garanties = EXCLUDED.garanties'
+)
 
 
 # « Terme » oui / non of a police (Gestion des polices): TPolice has no column for it, it is kept beside it.
@@ -291,6 +306,10 @@ def create_police_with_quittance(
                     """),
                     {"num_int": internal_id, **garanties},
                 )
+
+            if payload.dommages_cumules is not None:
+                conn.execute(text(DOMMAGES_DDL))
+                conn.execute(text(DOMMAGES_UPSERT), {"num_int": internal_id, "garanties": json.dumps(payload.dommages_cumules)})
 
             if payload.revalorisation and payload.revalorisation.date_revalorisation:
                 conn.execute(text(REVALORISATION_DDL))
@@ -554,7 +573,26 @@ def get_police_detail(
             conn.rollback()  # table not created yet: no revalorisation saved so far
             revalorisation_row = None
 
+        num_int = str(police.get("num_int") or "").strip()
+        try:
+            dommages = conn.execute(
+                text('SELECT garanties FROM dbo."TPoliceDommages" WHERE TRIM(num_int) = :i'), {"i": num_int},
+            ).scalar()
+        except SQLAlchemyError:
+            conn.rollback()  # table not created yet: none saved so far
+            dommages = None
+
+        try:
+            signature_row = conn.execute(
+                text('SELECT signee, date_rappel FROM dbo."TPoliceSignature" WHERE TRIM(num_int) = :i'), {"i": num_int},
+            ).mappings().first()
+        except SQLAlchemyError:
+            conn.rollback()  # table not created yet
+            signature_row = None
+
     return {
+        "dommages_cumules": dommages,
+        "signature": _plain(signature_row) if signature_row else None,
         "garanties": _plain(garanties_row) if garanties_row else None,
         "revalorisation": _plain(revalorisation_row) if revalorisation_row else None,
         "nom_client": nom_client,

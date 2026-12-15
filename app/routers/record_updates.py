@@ -1,3 +1,4 @@
+import json
 import random
 from datetime import datetime
 from typing import Any
@@ -11,6 +12,7 @@ from sqlalchemy.orm import Session
 from app.auth import require_current_user
 from app.config import settings
 from app.database import get_db
+from app.police_schemas import DommagesGarantie
 from app.routers.access import is_admin
 
 
@@ -48,6 +50,8 @@ class PoliceUpdate(BaseModel):
     hors_taxe: bool | None = None
     neuf: float | None = None
     venale: float | None = None
+    # the garanties ticked under Tous risques / Dommages cumulés and their montants (dbo."TPoliceDommages"); None: no cover
+    dommages_cumules: dict[DommagesGarantie, float | None] | None = None
 
 
 # API field -> TPolice column (mixed case, or an O/N flag).
@@ -100,12 +104,14 @@ def _update_row(db: Session, table_name: str, key_column: str, key_value: str, v
         raise HTTPException(status_code=503, detail="Impossible d'enregistrer les modifications.") from exc
 
 
-def _employee_commission_only(db: Session, user: dict[str, Any], table_name: str, key_column: str, key_value: str, values: dict[str, Any]) -> None:
-    """Only the administrator modifies a policy / receipt; the other users may only correct a commission already set."""
+def _employee_commission_only(db: Session, user: dict[str, Any], table_name: str, key_column: str, key_value: str, values: dict[str, Any],
+                              allowed: tuple[str, ...] = ("commission",)) -> None:
+    """Only the administrator modifies a policy / receipt; the other users may only correct a commission already set (and,
+    on such a receipt, its observation)."""
     if is_admin(user):
         return
-    if set(values) - {"commission"}:
-        raise HTTPException(status_code=403, detail="Seul l’administrateur peut modifier ces informations ; vous pouvez seulement corriger la commission.")
+    if set(values) - set(allowed):
+        raise HTTPException(status_code=403, detail=f"Seul l’administrateur peut modifier ces informations ; vous pouvez seulement corriger : {', '.join(allowed)}.")
     current = db.execute(text(f'SELECT commission FROM dbo."{table_name}" WHERE TRIM({key_column}) = :k LIMIT 1'), {"k": key_value.strip()}).scalar()
     if not current:
         raise HTTPException(status_code=403, detail="Aucune commission à modifier sur cet enregistrement.")
@@ -130,6 +136,19 @@ def update_police(num_int: str, payload: PoliceUpdate, user: dict[str, Any] = De
         except SQLAlchemyError as exc:
             db.rollback()
             raise HTTPException(status_code=503, detail="Impossible d'enregistrer le terme.") from exc
+    if "dommages_cumules" in values:
+        dommages = values.pop("dommages_cumules")
+        try:
+            from app.routers.polices import DOMMAGES_DDL, DOMMAGES_UPSERT
+            db.execute(text(DOMMAGES_DDL))
+            if dommages is None:
+                db.execute(text('DELETE FROM dbo."TPoliceDommages" WHERE TRIM(num_int) = :num_int'), {"num_int": num_int.strip()})
+            else:
+                db.execute(text(DOMMAGES_UPSERT), {"num_int": num_int.strip(), "garanties": json.dumps(dommages)})
+            db.commit()
+        except SQLAlchemyError as exc:
+            db.rollback()
+            raise HTTPException(status_code=503, detail="Impossible d'enregistrer les garanties.") from exc
     values = {key: (None if value is None else "O" if value else "N") if key in POLICE_FLAGS else value for key, value in values.items()}
     if values.get("etat"):
         values["etat"] = values["etat"].strip().upper()[:2]
@@ -142,7 +161,7 @@ def update_police(num_int: str, payload: PoliceUpdate, user: dict[str, Any] = De
 @router.put("/quittances/{num_quittance}")
 def update_quittance(num_quittance: str, payload: QuittanceUpdate, user: dict[str, Any] = Depends(require_current_user), db: Session = Depends(get_db)) -> dict[str, str]:
     values = payload.model_dump(exclude_unset=True)
-    _employee_commission_only(db, user, "TQuittance", "num_quittance", num_quittance, values)
+    _employee_commission_only(db, user, "TQuittance", "num_quittance", num_quittance, values, ("commission", "observation"))
     _update_row(db, "TQuittance", "num_quittance", num_quittance, values, QUITTANCE_COLUMNS)
     return {"num_quittance": num_quittance}
 
@@ -157,6 +176,8 @@ class QuittanceCreate(BaseModel):
     date_emission: datetime | None = None
     echeance: datetime | None = None
     tc: str | None = Field(default=None, pattern="^[TC]$")
+    # MM/YYYY, when it is chosen at the creation
+    periode: str | None = Field(default=None, pattern=r"^(0[1-9]|1[0-2])/[0-9]{4}$")
     prime_net: float | None = None
     # the parts of the prime totale (+ frais_quit, taxe) and of the montant (+ timbre, cout_attestation, transport)
     frais_quit: float | None = None
@@ -201,9 +222,9 @@ def create_quittance(payload: QuittanceCreate, db: Session = Depends(get_db)) ->
                 "num_quittance": number, "num_int": payload.num_int.strip(), "code_client": payload.code_client.strip(),
                 "code_branche": policy["code_branche"], "date_saisie": payload.date_saisie or datetime.now(),
                 "date_emission": payload.date_emission, "echeance": payload.echeance, "tc": payload.tc,
-                # a comptant quittance gets its période when it is validated in Réception comptant: until then it is
+                # the période chosen, else: a comptant quittance gets its période when it is validated in Réception comptant: until then it is
                 # "sans période" ('') and listed there; a terme one keeps the month of its échéance
-                "periode": "" if payload.tc != "T" else f"{period_source:%m/%Y}", "prime_net": payload.prime_net,
+                "periode": payload.periode or ("" if payload.tc != "T" else f"{period_source:%m/%Y}"), "prime_net": payload.prime_net,
                 "prime_total": payload.prime_total if payload.prime_total is not None else payload.montant_quittance, "commission": payload.commission,
                 "montant_quittance": payload.montant_quittance, "solde_quittance": payload.solde_quittance,
                 "date_reglement": payload.date_reglement, "date_m": payload.date_m or datetime.now(),

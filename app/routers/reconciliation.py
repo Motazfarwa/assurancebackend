@@ -32,7 +32,7 @@ POLICE_REFS = [
 ]
 NUM_INT_REFS = [
     ("TQuittance", "num_int"), ("TQuittance_Suivi", "num_int"), ("TPoliceFlotte", "num_int"), ("TPoliceGarantie", "num_int"),
-    ("TPoliceRevalorisation", "num_int"), ("TAvenant", "Num_int"), ("Sinistre", "Num_Int"), ("TBordereau", "num_int"),
+    ("TPoliceRevalorisation", "num_int"), ("TPoliceDommages", "num_int"), ("TAvenant", "Num_int"), ("Sinistre", "Num_Int"), ("TBordereau", "num_int"),
     ("TBordereauweb", "num_int"), ("TRecours", "num_int"),
 ]
 QUITTANCE_REFS = [
