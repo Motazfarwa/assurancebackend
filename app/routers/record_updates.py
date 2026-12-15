@@ -161,7 +161,22 @@ def update_police(num_int: str, payload: PoliceUpdate, user: dict[str, Any] = De
 @router.put("/quittances/{num_quittance}")
 def update_quittance(num_quittance: str, payload: QuittanceUpdate, user: dict[str, Any] = Depends(require_current_user), db: Session = Depends(get_db)) -> dict[str, str]:
     values = payload.model_dump(exclude_unset=True)
+    for key, label in (("prime_total", "La prime totale"), ("montant_quittance", "Le montant de la quittance")):
+        if key in values and (values[key] is None or values[key] < 0):
+            raise HTTPException(status_code=422, detail=f"{label} est obligatoire et ne peut pas être négatif(ve).")
     _employee_commission_only(db, user, "TQuittance", "num_quittance", num_quittance, values, ("commission", "observation"))
+    # the solde follows the montant: what is already paid on the quittance stays paid
+    if "montant_quittance" in values and "solde_quittance" not in values:
+        row = db.execute(text(
+            'SELECT COALESCE(montant_quittance, 0) AS montant, COALESCE(solde_quittance, 0) AS solde FROM dbo."TQuittance" WHERE TRIM(num_quittance) = :n FOR UPDATE'
+        ), {"n": num_quittance.strip()}).first()
+        if row is not None:
+            paid = round(float(row.montant) - float(row.solde), 3)
+            solde = round(values["montant_quittance"] - paid, 3)
+            if solde < 0:
+                db.rollback()
+                raise HTTPException(status_code=422, detail=f"{paid:.3f} DT sont déjà réglés sur cette quittance : le montant ne peut pas être inférieur.")
+            values["solde_quittance"] = solde
     _update_row(db, "TQuittance", "num_quittance", num_quittance, values, QUITTANCE_COLUMNS)
     return {"num_quittance": num_quittance}
 

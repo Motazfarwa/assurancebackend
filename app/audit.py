@@ -57,6 +57,7 @@ ENTITIES = [
     (r"^compagnies/[^/]+/branches", "Branche", "Code"),
     (r"^compagnies", "Compagnie", "Code"),
     (r"^ristournes", "Ristourne", "N°"),
+    (r"^frais-generaux/[^/]+/[^/]+", "Dépense / recette", "N°"),
     (r"^frais-generaux", "Frais généraux", "N°"),
     (r"^journaux/retours", "Retour de la quittance", "N°"),
     (r"^journaux/feuille/ajustement", "Ajustement de la feuille de caisse", ""),

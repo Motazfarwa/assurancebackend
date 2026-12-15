@@ -4,7 +4,7 @@ A frais général is a TDepense row of the agency: Typ_dep 'D' (frais généraux
 code_type from ttype_dep, mod_dep the payment mode (C chèque, V virement, E espèces, T traite, B carte bancaire), num_cheq the pièce,
 objet_dep the observation and code_banque the agency account it is paid from. num_dep is numbered per Typ_dep.
 """
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
@@ -165,21 +165,80 @@ def create_frais(payload: FraisCreate, db: Session = Depends(get_db)) -> dict[st
     return {"num_dep": number, "nature": payload.nature}
 
 
-@router.delete("/{nature}/{number}", status_code=204)
-def delete_frais(nature: str, number: int, db: Session = Depends(get_db)) -> Response:
-    if nature not in NATURES:
-        raise HTTPException(status_code=404, detail="Nature de frais inconnue.")
+# ---------------------------------------------------------------------------------------------
+# Suppression dépense technique / diverse et recette diverse (legacy screen)
+# ---------------------------------------------------------------------------------------------
+# The natures it offers: frais généraux W.J / M.J, techniques (sinistres, ristournes, experts), sorties and recettes diverses.
+DELETABLE = "DTSEF"
+# The legacy archive of the dépenses deleted: the row, Mouvement 'S', the day, the hour and the user.
+ARCHIVE_COLUMNS = (
+    'num_dep, "Typ_dep", date_dep, mont_dep, objet_dep, code_banque, num_cheq, date_cheq, code_client, num_police, sinistre, '
+    'num_quittance, mod_dep, code_type, "Comptabiliser", "Date_Comptabiliser", "Validation"'
+)
+
+
+@router.get("/suppression")
+def deletable_expenses(nature: str = Query("D", pattern=f"^[{DELETABLE}]$"), q: str = Query("", max_length=50), db: Session = Depends(get_db)) -> dict[str, Any]:
+    """The 100 latest dépenses of a nature, or those whose number, objet, pièce, client, sinistre, quittance or amount match."""
+    word = q.strip()
+    found = """ AND (CAST(d.num_dep AS text) LIKE :start OR d.objet_dep ILIKE :any OR d.num_cheq ILIKE :any OR TRIM(d.code_client) = :word
+                OR d.sinistre ILIKE :any OR d.num_quittance ILIKE :any OR d.num_police ILIKE :any
+                OR TO_CHAR(ROUND(d.mont_dep::numeric, 3), 'FM999999990.000') LIKE :amount
+                OR TRIM(d.code_client) IN (SELECT TRIM(k.code_client) FROM dbo."TClient" k WHERE k.nom_client ILIKE :any AND TRIM(k.code_client) <> ''))"""
+    escaped = word.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
     try:
-        row = db.execute(
-            text('SELECT COALESCE("Comptabiliser", \'N\') AS c FROM dbo."TDepense" WHERE "Typ_dep" = :n AND num_dep = :num'),
-            {"n": nature, "num": number},
-        ).first()
-        if row is None:
-            raise HTTPException(status_code=404, detail=f"Frais n° {number} introuvable.")
+        rows = db.execute(text(f"""
+            SELECT d.num_dep, d.date_dep, TRIM(d.mod_dep) AS mode, d.mont_dep AS montant, TRIM(d.code_type) AS code_type, TRIM(t.libelle) AS libelle,
+                   TRIM(d.objet_dep) AS objet, TRIM(d.code_banque) AS code_banque, TRIM(b.num_compte_b) AS num_compte, TRIM(d.num_cheq) AS num_piece,
+                   d.date_cheq AS date_piece, TRIM(d.num_quittance) AS num_quittance, TRIM(d.num_police) AS num_police, TRIM(d.sinistre) AS sinistre,
+                   TRIM(d.code_client) AS code_client, TRIM(c.nom_client) AS nom_client,
+                   COALESCE(d."Comptabiliser", 'N') = 'O' AS comptabilise, d."Date_Comptabiliser" AS date_comptabiliser
+            FROM (SELECT * FROM dbo."TDepense" d WHERE TRIM(d."Typ_dep") = :n{found if word else ''} ORDER BY d.num_dep DESC LIMIT 100) d
+            LEFT JOIN LATERAL (SELECT libelle FROM dbo.ttype_dep t WHERE TRIM(t.code_type) = TRIM(d.code_type) LIMIT 1) t ON TRUE
+            LEFT JOIN LATERAL (SELECT num_compte_b FROM dbo."TBanque" b WHERE TRIM(b.code_banque) = TRIM(d.code_banque) LIMIT 1) b ON TRUE
+            LEFT JOIN LATERAL (SELECT nom_client FROM dbo."TClient" c WHERE TRIM(c.code_client) = TRIM(d.code_client) AND TRIM(d.code_client) <> '' LIMIT 1) c ON TRUE
+            ORDER BY d.num_dep DESC
+        """), {"n": nature, **({"word": word, "start": f"{escaped}%", "any": f"%{escaped}%", "amount": f"{escaped.replace(',', '.').replace(' ', '')}%"} if word else {})}).mappings().all()
+    except SQLAlchemyError as exc:
+        raise _fail(exc) from exc
+    return {"items": [_plain(row) for row in rows]}
+
+
+@router.delete("/{nature}/{number}", status_code=204)
+def delete_frais(nature: str, number: int, user: dict[str, Any] = Depends(require_current_user), db: Session = Depends(get_db)) -> Response:
+    """Deletes a dépense / recette not comptabilisée, kept in dbo."STDepense" as the legacy does. The payment of a
+    ristourne deleted: the ristourne is to pay again (its solde goes back up)."""
+    if len(nature) != 1 or nature not in DELETABLE:
+        raise HTTPException(status_code=404, detail="Nature de dépense inconnue.")
+    key = {"n": nature, "num": number}
+    where = 'TRIM("Typ_dep") = :n AND num_dep = :num'
+    try:
+        rows = db.execute(text(
+            f'SELECT COALESCE("Comptabiliser", \'N\') AS c, mont_dep, TRIM(num_quittance) AS quittance FROM dbo."TDepense" WHERE {where} FOR UPDATE'), key).all()
+        if not rows:
+            raise HTTPException(status_code=404, detail=f"Dépense n° {number} introuvable : elle est peut-être déjà supprimée.")
+        if len(rows) > 1:
+            raise HTTPException(status_code=409, detail=f"Plusieurs dépenses portent le n° {number} : suppression refusée.")
+        row = rows[0]
         if row.c == "O":
-            raise HTTPException(status_code=409, detail="Frais comptabilisé : il ne peut pas être supprimé.")
-        db.execute(text('DELETE FROM dbo."TDepense" WHERE "Typ_dep" = :n AND num_dep = :num'), {"n": nature, "num": number})
+            raise HTTPException(status_code=409, detail=f"Dépense n° {number} comptabilisée : elle ne peut pas être supprimée.")
+        now = datetime.now(timezone(timedelta(hours=1))).replace(tzinfo=None, microsecond=0)  # Tunisia
+        db.execute(text(
+            f'INSERT INTO dbo."STDepense" ({ARCHIVE_COLUMNS}, "Mouvement", "Date_Mvt", "Heure_Mvt", "Utilisateur") '
+            f"SELECT {ARCHIVE_COLUMNS}, 'S', :day, :hour, :user FROM dbo.\"TDepense\" WHERE {where}"
+        ), {**key, "day": datetime(now.year, now.month, now.day), "hour": now.replace(year=1900, month=1, day=1), "user": str(user.get("sub") or "")[:30]})
+        db.execute(text(f'DELETE FROM dbo."TDepense" WHERE {where}'), key)
+        if nature == "T" and row.quittance:
+            db.execute(text("""
+                UPDATE dbo."TQuittance" q SET
+                    solde_quittance = LEAST(COALESCE(q.montant_quittance, 0), ROUND((COALESCE(q.solde_quittance, 0) + :montant)::numeric, 3)),
+                    "Date_Reglement" = (SELECT MAX(d.date_dep) FROM dbo."TDepense" d WHERE TRIM(d."Typ_dep") = 'T' AND TRIM(d.num_quittance) = :quittance)
+                WHERE TRIM(q.num_quittance) = :quittance AND TRIM(q.type_quittance) = 'R'
+            """), {"montant": float(row.mont_dep or 0), "quittance": row.quittance})
         db.commit()
+    except HTTPException:
+        db.rollback()
+        raise
     except SQLAlchemyError as exc:
         db.rollback()
         raise _fail(exc) from exc
