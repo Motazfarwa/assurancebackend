@@ -71,16 +71,17 @@ class FraisCreate(BaseModel):
 @router.get("/options")
 def options(db: Session = Depends(get_db)) -> dict[str, Any]:
     """The natures with their types of frais, the payment modes, all the agency accounts of Gestion des banques not
-    archived (the ones of the frais généraux, Type_Dep 'D', first: a sortie or a recette diverse is also paid from a
-    company's account) and the last frais généraux account used per nature, preselected."""
+    archived (frais_generaux: the ones of Type_Dep 'D', the only ones the screen offers for the nature Frais Généraux; a
+    sortie or a recette diverse is also paid from a company's account) and the last frais généraux account used per nature, preselected."""
     try:
         types = db.execute(text(
             'SELECT TRIM(code_type) AS code_type, TRIM(libelle) AS libelle, TRIM(typ_dep) AS nature FROM dbo.ttype_dep '
             "WHERE TRIM(typ_dep) IN :natures ORDER BY code_type"
         ).bindparams(bindparam("natures", expanding=True)), {"natures": list(NATURES)}).mappings().all()
         banks = db.execute(text(
-            'SELECT TRIM(code_banque) AS code_banque, TRIM(nom_banque) AS nom_banque FROM dbo."TBanque" '
-            "WHERE COALESCE(\"Archive\", FALSE) = FALSE ORDER BY (TRIM(COALESCE(\"Type_Dep\", '')) = 'D') DESC, code_banque"
+            'SELECT TRIM(code_banque) AS code_banque, TRIM(nom_banque) AS nom_banque, '
+            "TRIM(COALESCE(\"Type_Dep\", '')) = 'D' AS frais_generaux FROM dbo.\"TBanque\" "
+            'WHERE COALESCE("Archive", FALSE) = FALSE ORDER BY frais_generaux DESC, code_banque'
         )).mappings().all()
         last = db.execute(text(
             'SELECT DISTINCT ON ("Typ_dep") TRIM("Typ_dep") AS nature, TRIM(code_banque) AS code_banque FROM dbo."TDepense" '
