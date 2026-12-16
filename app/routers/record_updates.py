@@ -243,7 +243,8 @@ def create_quittance(payload: QuittanceCreate, db: Session = Depends(get_db)) ->
             {
                 "num_quittance": number, "num_int": payload.num_int.strip(), "code_client": payload.code_client.strip(),
                 "code_branche": policy["code_branche"], "date_saisie": payload.date_saisie or datetime.now(),
-                "date_emission": payload.date_emission, "echeance": payload.echeance, "tc": payload.tc,
+                "date_emission": payload.date_emission, "echeance": payload.echeance,
+                "tc": "" if payload.type_quittance == "R" else payload.tc,  # a ristourne has no T/C, as in the legacy data (Réception comptant lists it so)
                 # the période chosen, else: a comptant quittance gets its période when it is validated in Réception comptant: until then it is
                 # "sans période" ('') and listed there; a terme one keeps the month of its échéance
                 "periode": payload.periode or ("" if payload.tc != "T" else f"{period_source:%m/%Y}"), "prime_net": payload.prime_net,

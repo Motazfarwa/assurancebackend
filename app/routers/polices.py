@@ -380,7 +380,7 @@ def create_police_with_quittance(
                         "num_attestation": q.num_attestation,
                         "observation": q.observation,
                         "type_quittance": (q.type_quittance or "").strip() or "P",
-                        "tc": "C",
+                        "tc": "" if (q.type_quittance or "").strip() == "R" else "C",  # a ristourne has no T/C, as in the legacy data
                         "tne": "O" if q.tne else "N",
                         "re": "O" if q.re else "N",
                         "avenant": "O" if q.avenant else "N",

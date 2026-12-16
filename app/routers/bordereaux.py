@@ -756,6 +756,15 @@ def cancel_period_fusion(
     db.commit()
 
 
+# The T/C of a quittance for Réception comptant, as the legacy screen. A ristourne has no T/C ('') in the legacy data and is
+# received au comptant: the ones saved with TC 'C' (2023-2024) are not listed there, so they are of no T/C here ('-').
+# A prime saved without T/C (by this application) is a comptant one.
+COMPTANT_SQL = (
+    "CASE WHEN UPPER(COALESCE(TRIM(type_quittance), '')) = 'R' THEN CASE WHEN COALESCE(TRIM(tc), '') = '' THEN 'C' ELSE '-' END "
+    "ELSE COALESCE(NULLIF(TRIM(tc), ''), 'C') END"
+)
+
+
 @router.get("/quittances")
 def quittances(
     tc: str = Query(default="C", pattern="^[TC]$"),
@@ -768,20 +777,15 @@ def quittances(
     """Quittances of dbo."TQuittance" of a type (T/C) and period, in the shape of the bordereau lines; an empty period
     gives the quittances whose "Periode" is '' (optionally of one due year). The company is the one of the quittance's
     policy: one company, or a list of them ("1,4,9")."""
-    # A quittance saved without T/C by the app (a prime, not a ristourne) is a comptant one; a "Periode" left NULL is
-    # "sans période" as well as '' (both were missing from Réception comptant).
+    # a "Periode" left NULL is "sans période" as well as ''
     conditions = [
-        "COALESCE(NULLIF(TRIM(q.tc), ''), CASE WHEN UPPER(COALESCE(TRIM(q.type_quittance), '')) <> 'R' THEN 'C' END) = :t",
+        f"{COMPTANT_SQL} = :t",  # tc and type_quittance are columns of TQuittance only
         "COALESCE(TRIM(q.\"Periode\"), '') = :p",
         # the primes and the ristournes only, as the legacy état « Quittances non débitées » (PS_Imp_Quittance_Non_Debitee,
         # printed by type): a quittance of type C is never among them
         "COALESCE(NULLIF(UPPER(TRIM(q.type_quittance)), ''), 'P') IN ('P', 'R')",
     ]
     params: dict[str, Any] = {"t": tc, "p": periode}
-    if not periode:
-        # a ristourne already settled has nothing left to receive: the legacy RECEPTION COMPTANT does not list it (the
-        # ones of 2023-2024 were saved with TC 'C' and never got a period). The settled primes stay, as in the legacy.
-        conditions.append("(COALESCE(TRIM(q.type_quittance), '') <> 'R' OR ABS(COALESCE(q.solde_quittance, 0)) >= 0.0005)")
     if annee is not None and not periode:
         conditions.append("EXTRACT(YEAR FROM q.echeance) = :a")
         params["a"] = annee
@@ -821,7 +825,7 @@ def set_quittance_period(payload: QuittancePeriodIn, user: dict[str, Any] = Depe
         text(
             'UPDATE dbo."TQuittance" SET "Periode" = :p, "Update_User" = :u, "Update_Date" = now() '
             'WHERE TRIM(num_quittance) = :q AND TRIM(num_int) = :n AND TRIM(COALESCE("Periode", \'\')) = :avant '
-            "AND COALESCE(NULLIF(TRIM(tc), ''), CASE WHEN UPPER(COALESCE(TRIM(type_quittance), '')) <> 'R' THEN 'C' END) = 'C'"
+            f"AND {COMPTANT_SQL} = 'C'"
         ),
         {"p": payload.periode, "u": str(user.get("sub", ""))[:20], "q": payload.num_quittance.strip(), "n": payload.num_int.strip(), "avant": payload.avant},
     )
@@ -857,7 +861,7 @@ def update_quittance_line(payload: QuittanceLineIn, user: dict[str, Any] = Depen
     try:
         quittance = db.execute(
             text('SELECT COALESCE(montant_quittance, prime_total, 0) AS montant, COALESCE(solde_quittance, 0) AS solde '
-                 'FROM dbo."TQuittance" WHERE TRIM(num_quittance) = :q AND TRIM(num_int) = :n AND tc = \'C\' FOR UPDATE'),
+                 f'FROM dbo."TQuittance" WHERE TRIM(num_quittance) = :q AND TRIM(num_int) = :n AND {COMPTANT_SQL} = \'C\' FOR UPDATE'),
             params,
         ).mappings().first()
         if quittance is None:
@@ -870,7 +874,7 @@ def update_quittance_line(payload: QuittanceLineIn, user: dict[str, Any] = Depen
                 raise HTTPException(status_code=422, detail=f"Prime trop basse : la quittance N° {old} est déjà réglée de {paid:.3f}.")
             db.execute(
                 text('UPDATE dbo."TQuittance" SET prime_total = :p, montant_quittance = :p, solde_quittance = :s, "Update_User" = :u, "Update_Date" = now() '
-                     'WHERE TRIM(num_quittance) = :q AND TRIM(num_int) = :n AND tc = \'C\''),
+                     f'WHERE TRIM(num_quittance) = :q AND TRIM(num_int) = :n AND {COMPTANT_SQL} = \'C\''),
                 {**params, "p": prime, "s": max(solde, 0.0)},
             )
         new = (payload.nouveau_numero or "").strip()
@@ -882,7 +886,7 @@ def update_quittance_line(payload: QuittanceLineIn, user: dict[str, Any] = Depen
                     raise HTTPException(status_code=409, detail=f"La quittance N° {old} est déjà utilisée par {label} : son numéro ne peut plus changer.")
             db.execute(
                 text('UPDATE dbo."TQuittance" SET num_quittance = :x, "Update_User" = :u, "Update_Date" = now() '
-                     'WHERE TRIM(num_quittance) = :q AND TRIM(num_int) = :n AND tc = \'C\''),
+                     f'WHERE TRIM(num_quittance) = :q AND TRIM(num_int) = :n AND {COMPTANT_SQL} = \'C\''),
                 {**params, "x": new},
             )
             # its carte verte dates (table of this application, when present) follow the number
