@@ -170,6 +170,11 @@ def search_receipts(
         params,
     ).mappings().all()
     items = [serialize(row) for row in rows]
+    # the amounts to the millime: legacy rows keep doubles such as Taxe 111.75059999999999 (shown 111.751)
+    for item in items:
+        for key, value in item.items():
+            if isinstance(value, float):
+                item[key] = round(value, 3)
     sheets = _cash_sheets(db, [str(row["num_quittance"] or "").strip() for row in rows])
     for item in items:
         item["feuille_caisse"] = sheets.get(str(item.get("num_quittance") or "").strip(), "")
@@ -252,7 +257,7 @@ def receipt_print(num_quittance: str, db: Session = Depends(get_db)) -> dict[str
     end = None
     if start and police and police["duree"] and police["unite"] in ("A", "M", "J"):
         end = _add_duration(start, police["unite"], int(police["duree"])) - timedelta(days=1)
-    plain = lambda value: float(value) if value is not None else 0.0  # noqa: E731
+    plain = lambda value: round(float(value), 3) if value is not None else 0.0  # noqa: E731
     return {
         "num_quittance": str(q["num_quittance"]).strip(),
         "compagnie": {

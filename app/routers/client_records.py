@@ -36,7 +36,10 @@ def client_records(db: Session, client_code: str, table_name: str, order_column:
     if order_column in table.c:
         query = query.order_by(table.c[order_column].desc().nullslast())
     rows = db.execute(query.limit(limit)).mappings().all()
-    return {"items": [serialize(row) for row in rows], "total": len(rows)}
+    items = [serialize(row) for row in rows]
+    if table_name == "TQuittance":  # the amounts to the millime (legacy doubles such as Taxe 111.75059999999999)
+        items = [{key: round(value, 3) if isinstance(value, float) else value for key, value in item.items()} for item in items]
+    return {"items": items, "total": len(rows)}
 
 
 # The prime shown for a police (as the legacy software): its last prime quittance when that one is a terme (T), otherwise

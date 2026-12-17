@@ -1,7 +1,16 @@
 
 from datetime import date, datetime
 from typing import Literal, Optional
-from pydantic import BaseModel, Field, ConfigDict
+from pydantic import BaseModel, Field, ConfigDict, field_validator
+
+
+class MillimeAmounts(BaseModel):
+    """The amounts of a quittance are kept to the millime (3 decimals): a typed or computed 111.75059999 is saved 111.751."""
+
+    @field_validator("*", mode="after")
+    @classmethod
+    def _to_millimes(cls, value):
+        return round(value, 3) if isinstance(value, float) else value
 
 
 class PoliceCreate(BaseModel):
@@ -47,7 +56,7 @@ class PoliceCreate(BaseModel):
     obser: Optional[str] = None
 
 
-class QuittanceCreate(BaseModel):
+class QuittanceCreate(MillimeAmounts):
     model_config = ConfigDict(extra="forbid")
 
     date_saisie: Optional[datetime] = None

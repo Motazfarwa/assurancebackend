@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session
 from app.auth import require_current_user
 from app.config import settings
 from app.database import get_db
-from app.police_schemas import DommagesGarantie
+from app.police_schemas import DommagesGarantie, MillimeAmounts
 from app.routers.access import is_admin
 
 
@@ -61,7 +61,7 @@ POLICE_COLUMNS = {"unite": "Unite", "heure_effet": "Heure_Effet", "date_mvt": "D
 POLICE_FLAGS = {"renouvelable", "participation", "tous_risque", "hors_taxe"}
 
 
-class QuittanceUpdate(BaseModel):
+class QuittanceUpdate(MillimeAmounts):
     model_config = ConfigDict(extra="forbid")
 
     date_saisie: datetime | None = None
@@ -217,7 +217,7 @@ def update_quittance(num_quittance: str, payload: QuittanceUpdate, user: dict[st
     return {"num_quittance": num_quittance}
 
 
-class QuittanceCreate(BaseModel):
+class QuittanceCreate(MillimeAmounts):
     model_config = ConfigDict(extra="forbid")
 
     num_int: str = Field(min_length=1, max_length=15)
