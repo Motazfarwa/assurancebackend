@@ -30,9 +30,10 @@ MODES = {"C": "Chèque", "V": "Virement", "E": "Espèces", "T": "Traite", "B": "
 MODE_CODES = "".join(MODES)
 # Types no longer offered when a frais is entered (companies the agency no longer works with); their history stays.
 HIDDEN_TYPES = {"RCOMM STAR M. JEMMALI", "RCOMM BIAT ASSUR M. JEMMALI", "RCOMM MAE W. JEMMALI"}
-# Types left out of the état des frais généraux (and no longer entered): « Entrées diverses ».
-HIDDEN_ETAT_CODES = ["E01"]
-# E01 is offered again when a recette is entered, under the name the agency gives it.
+# The état (module 401) consults every nature entered: frais généraux, recettes diverses, sorties diverses, and R the
+# règlements sinistre / ristourne (Typ_dep 'T', dépenses techniques); T: all of them.
+ETAT_NATURES = {"D": ["D"], "E": ["E"], "S": ["S"], "F": ["F"], "R": ["T"], "T": ["D", "E", "S", "T"]}
+# E01 (« Entrées diverses » in ttype_dep) is entered and listed under the name the agency gives it.
 TYPE_LABELS = {"E01": "Recettes diverses"}
 # Sorties diverses (S) and recettes diverses (E) have their own modules (404, 406): a frais général offers only its own types.
 SHARED_TYPES: dict[str, list[tuple[str, str]]] = {}
@@ -106,11 +107,12 @@ def options(db: Session = Depends(get_db)) -> dict[str, Any]:
 
 @router.get("")
 def list_frais(
-    nature: str = Query("D", pattern=f"^[TF{NATURE_CODES}]$"), debut: date | None = None, fin: date | None = None,
+    nature: str = Query("D", pattern=f"^[{''.join(ETAT_NATURES)}]$"), debut: date | None = None, fin: date | None = None,
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    """The frais of a nature between two dates (by default the current month), newest first. T (tous): the dépenses
-    (frais généraux, D) and the recettes (E) together, with the total of each."""
+    """The frais of a nature between two dates (by default the current month), newest first. T (tous): every nature
+    together (ETAT_NATURES). total_recettes: the recettes diverses (E); total_depenses: all the others. A règlement also
+    has its police, its client and the N° of its sinistre or ristourne."""
     today = date.today()
     debut = debut or today.replace(day=1)
     fin = fin or today
@@ -119,15 +121,16 @@ def list_frais(
             SELECT d.num_dep, d.date_dep, TRIM(d.code_type) AS code_type, TRIM(t.libelle) AS libelle, TRIM(d.mod_dep) AS mode,
                    TRIM(d.num_cheq) AS num_piece, d.date_cheq AS date_piece, TRIM(d.code_banque) AS code_banque,
                    d.mont_dep AS montant, TRIM(d.objet_dep) AS observation, COALESCE(d."Comptabiliser", 'N') = 'O' AS comptabilise,
-                   TRIM(d."Typ_dep") AS nature
+                   TRIM(d."Typ_dep") AS nature, TRIM(d.num_police) AS num_police, TRIM(d.code_client) AS code_client, TRIM(c.nom_client) AS nom_client,
+                   COALESCE(NULLIF(TRIM(d.sinistre), ''), NULLIF(TRIM(d.num_quittance), '')) AS reference
             FROM dbo."TDepense" d LEFT JOIN dbo.ttype_dep t ON TRIM(t.code_type) = TRIM(d.code_type)
+            LEFT JOIN LATERAL (SELECT nom_client FROM dbo."TClient" c WHERE TRIM(c.code_client) = TRIM(d.code_client) AND TRIM(d.code_client) <> '' LIMIT 1) c ON TRUE
             WHERE TRIM(d."Typ_dep") = ANY(:natures) AND d.date_dep >= :debut AND d.date_dep < :fin
-              AND NOT (COALESCE(TRIM(d.code_type), '') = ANY(:hidden))
             ORDER BY d.date_dep DESC, d.num_dep DESC
-        """), {"natures": ["D", "E"] if nature == "T" else [nature], "debut": debut, "fin": fin + timedelta(days=1), "hidden": HIDDEN_ETAT_CODES}).mappings().all()
+        """), {"natures": ETAT_NATURES[nature], "debut": debut, "fin": fin + timedelta(days=1)}).mappings().all()
     except SQLAlchemyError as exc:
         raise _fail(exc) from exc
-    items = [_plain(row) for row in rows]
+    items = [{**item, "libelle": TYPE_LABELS.get(item["code_type"], item["libelle"])} for item in map(_plain, rows)]
     depenses = round(sum(float(row["montant"] or 0) for row in items if row["nature"] != "E"), 3)
     recettes = round(sum(float(row["montant"] or 0) for row in items if row["nature"] == "E"), 3)
     return {"items": items, "total": round(depenses + recettes, 3), "total_depenses": depenses, "total_recettes": recettes}
