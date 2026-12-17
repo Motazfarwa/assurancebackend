@@ -8,7 +8,7 @@ the same consultation repeated within a few minutes is recorded once).
 
 What exactly was done is kept in dbo."TMouchardDetail" (same "N"): for a change, each field with its value before and
 after (the record is read before the change and again after it); for an addition, the values of the new record; for a
-deletion, the values of the deleted record; otherwise the data sent. Passwords and file contents are never kept.
+deletion, the values of the deleted record; for an état, its filters; otherwise the data sent. Passwords and file contents are never kept.
 """
 import json
 import logging
@@ -189,6 +189,7 @@ LABELS = {
     "nom_locuteur": "Nom du contact", "adresse": "Adresse", "ville": "Ville", "tel": "Téléphone", "adresse_email": "Email",
     "Date_Sinistre": "Date sinistre", "Num_Sinistre_Agence": "N° sinistre", "Cloture": "Clôturé", "Regle": "Réglé",
     "Montant_Reglement": "Montant réglé", "Montant_Devis": "Montant devis", "Code_Expert1": "Expert",
+    "debut": "Du", "fin": "Au", "du": "Du", "au": "Au", "date_debut": "Du", "date_fin": "Au", "compagnie": "Compagnie",
     "nom_banque": "Nom banque", "num_compte_b": "N° compte", "credit_ini": "Crédit initial", "Modules": "Modules autorisés",
 }
 MAX_VALUE = 300
@@ -427,7 +428,9 @@ async def audit_middleware(request: Request, call_next):
         response = await call_next(request)
         user = _user(request)
         if 200 <= response.status_code < 300 and user:
-            response.background = BackgroundTask(record, str(user), *read)  # written after the answer is sent
+            # an état: the filters it was asked with are kept (a consultation already names its record)
+            asked = _sent({key: re.sub(r"^(\d{4})-(\d{2})-(\d{2})$", r"\3/\2/\1", value) for key, value in request.query_params.items()}) if read[0] == "Impression" else None
+            response.background = BackgroundTask(record, str(user), *read, {"type": "filtres", "valeurs": asked} if asked else None)  # written after the answer is sent
         return response
     if method not in VERBS and not (method == "POST" and request.url.path.endswith("/api/auth/login")):
         return await call_next(request)
