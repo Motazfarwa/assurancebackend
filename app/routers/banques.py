@@ -32,8 +32,9 @@ COLUMNS = (
 
 
 def ensure_proprietaire_columns(db: Session) -> None:
-    """Nom / prénom of the account's propriétaire (the bénéficiaire printed under the RIB of the mémoire de règlement):
-    app columns, added the first time they are needed."""
+    """App columns, added the first time they are needed. Shown in Gestion des banques as « Banque de l'agence »
+    (nom_proprietaire: the bank holding the account, e.g. Attijari Bank) and « Bénéficiaire » (prenom_proprietaire: the
+    account holder, e.g. Assurance Jemmali); both are printed with the RIB on the mémoire de règlement."""
     db.execute(text('ALTER TABLE dbo."TBanque" ADD COLUMN IF NOT EXISTS nom_proprietaire varchar(60), '
                     'ADD COLUMN IF NOT EXISTS prenom_proprietaire varchar(60)'))
     db.commit()
@@ -79,8 +80,9 @@ def _values(payload: BanqueIn, db: Session) -> dict[str, Any]:
         "type_dep": payload.type_dep,
         "company": company or 0,
         "archive": payload.archive,
-        "nom_prop": (payload.nom_proprietaire or "").strip().upper() or None,
-        "prenom_prop": (payload.prenom_proprietaire or "").strip().upper() or None,
+        # kept as typed: printed as such on the mémoire de règlement (« Attijari Bank », « Assurance Jemmali »)
+        "nom_prop": " ".join((payload.nom_proprietaire or "").split()) or None,
+        "prenom_prop": " ".join((payload.prenom_proprietaire or "").split()) or None,
     }
 
 

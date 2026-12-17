@@ -486,17 +486,22 @@ def get_police_detail(
     num_police: str | None = Query(default=None, max_length=20),
     code_client: str | None = Query(default=None, max_length=20),
     num_imat: str | None = Query(default=None, max_length=20),
+    num_int: str | None = Query(default=None, max_length=20),
 ):
-    """Full policy (and its latest receipt) by policy number, by registration plate (spaces and case ignored: the
+    """Full policy (and its latest receipt) by its internal number (one police of « Visualisation des polices », even
+    when another client's police has the same N° police), by policy number, by registration plate (spaces and case ignored: the
     policy in force first, then the latest), or failing that the client's latest policy."""
     number = (num_police or "").strip()
     client = (code_client or "").strip()
     plate = re.sub(r"\s", "", (num_imat or "")).upper()
-    if not number and not client and not plate:
+    internal = (num_int or "").strip()
+    if not number and not client and not plate and not internal:
         raise HTTPException(status_code=422, detail="Renseignez un numéro de police, une immatriculation ou un code client")
 
     with engine.connect() as conn:
-        if number:
+        if internal:
+            rows = conn.execute(text('SELECT * FROM dbo."TPolice" p WHERE TRIM(p.num_int) = :i'), {"i": internal}).mappings().all()
+        elif number:
             rows = conn.execute(
                 text('SELECT * FROM dbo."TPolice" p WHERE TRIM(p.num_police) = :n ORDER BY p.date_creation DESC NULLS LAST'),
                 {"n": number},

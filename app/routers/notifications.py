@@ -114,6 +114,13 @@ EMAIL_ANY = (
 
 INCOMPLETE_SQL = f"""
     WITH pol AS (SELECT DISTINCT TRIM(p.code_client) AS code FROM dbo."TPolice" p
+    ), pol_reel AS (
+        -- « Aucune quittance » is a real anomaly only for a police that must have one:
+        -- not a fleet police (555/666/777/888/999, their quittances are not kept on them),
+        -- not a police of before 2000 (the old app kept no quittances then: 2000+ polices have one at 99 %)
+        SELECT DISTINCT TRIM(p.code_client) AS code FROM dbo."TPolice" p
+        WHERE LEFT(TRIM(p.num_int), 3) NOT IN ('555', '666', '777', '888', '999')
+          AND (p.effet IS NULL OR p.effet >= DATE '2000-01-01')
     ), quit AS (
         SELECT TRIM(q.code_client) AS code FROM dbo."TQuittance" q
         UNION
@@ -126,11 +133,12 @@ INCOMPLETE_SQL = f"""
                    CASE WHEN COALESCE(k.cp, 0) = 0 AND COALESCE(k.cp_b, 0) = 0 THEN 'code postal' END,
                    CASE WHEN NOT ({PHONE_HOME} OR {PHONE_OFFICE}) THEN 'téléphone' END
                ], NULL) AS coordonnees,
-               pol.code IS NULL AS sans_police, quit.code IS NULL AS sans_quittance,
+               pol.code IS NULL AS sans_police, pol_reel.code IS NOT NULL AND quit.code IS NULL AS sans_quittance,
                -- the email is not one of the coordonnées required: only its own filter « Sans email » lists it
                NOT {EMAIL_ANY} AS sans_email
         FROM dbo."TClient" k
         LEFT JOIN pol ON pol.code = TRIM(k.code_client)
+        LEFT JOIN pol_reel ON pol_reel.code = TRIM(k.code_client)
         LEFT JOIN quit ON quit.code = TRIM(k.code_client)
     )
     SELECT * FROM c

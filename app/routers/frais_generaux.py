@@ -1,7 +1,7 @@
 """Saisie des frais généraux, as in the legacy software.
 
 A frais général is a TDepense row of the agency: Typ_dep 'D' (frais généraux W.J, types D01..D16) or 'F' (M.J, F01..F17),
-code_type from ttype_dep, mod_dep the payment mode (C chèque, V virement, E espèces, T traite, B carte bancaire), num_cheq the pièce,
+code_type from ttype_dep, mod_dep the payment mode (C chèque, V virement, E espèces, T traite, B carte bancaire, P prélèvement), num_cheq the pièce,
 objet_dep the observation and code_banque the agency account it is paid from. num_dep is numbered per Typ_dep.
 """
 from datetime import date, datetime, timedelta, timezone
@@ -26,15 +26,16 @@ router = APIRouter(prefix="/api/frais-generaux", tags=["Frais généraux"], depe
 # lists them all (crédit 'E', débit 'D' and 'S').
 NATURES = {"D": "Frais Généraux (W.J)", "E": "Recettes diverses", "S": "Sorties diverses"}
 NATURE_CODES = "".join(NATURES)
-MODES = {"C": "Chèque", "V": "Virement", "E": "Espèces", "T": "Traite", "B": "Carte bancaire"}
+MODES = {"C": "Chèque", "V": "Virement", "E": "Espèces", "T": "Traite", "B": "Carte bancaire", "P": "Prélèvement"}
+MODE_CODES = "".join(MODES)
 # Types no longer offered when a frais is entered (companies the agency no longer works with); their history stays.
 HIDDEN_TYPES = {"RCOMM STAR M. JEMMALI", "RCOMM BIAT ASSUR M. JEMMALI", "RCOMM MAE W. JEMMALI"}
 # Types left out of the état des frais généraux (and no longer entered): « Entrées diverses ».
 HIDDEN_ETAT_CODES = ["E01"]
 # E01 is offered again when a recette is entered, under the name the agency gives it.
 TYPE_LABELS = {"E01": "Recettes diverses"}
-# Recettes diverses (E01) is offered under the frais généraux (W.J) too; entered there, it is saved as a recette ('E').
-SHARED_TYPES = {"D": [("E01", "E")]}
+# Sorties diverses (S) and recettes diverses (E) have their own modules (404, 406): a frais général offers only its own types.
+SHARED_TYPES: dict[str, list[tuple[str, str]]] = {}
 
 
 def _label_key(label: Any) -> str:
@@ -59,7 +60,7 @@ def _fail(exc: SQLAlchemyError) -> HTTPException:
 class FraisCreate(BaseModel):
     nature: str = Field(pattern=f"^[{NATURE_CODES}]$")
     code_type: str = Field(min_length=1, max_length=10)
-    mode: str = Field(pattern="^[CVETB]$")
+    mode: str = Field(pattern=f"^[{MODE_CODES}]$")
     date_dep: date
     num_piece: str | None = Field(default=None, max_length=20)
     date_piece: date | None = None
@@ -146,9 +147,7 @@ def create_frais(payload: FraisCreate, db: Session = Depends(get_db)) -> dict[st
             raise HTTPException(status_code=422, detail="Ce type de frais n’appartient pas à la nature choisie.")
         # No sequence in this database: the next number of the nature, under a lock so two entries cannot share it.
         db.execute(text("SELECT pg_advisory_xact_lock(hashtext('dbo.TDepense.num_dep'))"))
-        number = db.execute(
-            text('SELECT COALESCE(MAX(num_dep), 0) + 1 FROM dbo."TDepense" WHERE "Typ_dep" = :n'), {"n": payload.nature}
-        ).scalar_one()
+        number = _next_number(db, payload.nature)
         db.execute(text("""
             INSERT INTO dbo."TDepense" (num_dep, "Typ_dep", date_dep, mont_dep, objet_dep, code_banque, num_cheq, date_cheq,
                 code_client, sinistre, mod_dep, code_type, "Comptabiliser", "Validation", "Create_Date")
@@ -161,10 +160,27 @@ def create_frais(payload: FraisCreate, db: Session = Depends(get_db)) -> dict[st
             "mode": payload.mode, "code_type": payload.code_type.strip(), "now": datetime.now(),
         })
         db.commit()
+    except HTTPException:
+        db.rollback()
+        raise
     except SQLAlchemyError as exc:
         db.rollback()
         raise _fail(exc) from exc
     return {"num_dep": number, "nature": payload.nature}
+
+
+def _next_number(db: Session, nature: str) -> int:
+    return int(db.execute(text('SELECT COALESCE(MAX(num_dep), 0) + 1 FROM dbo."TDepense" WHERE "Typ_dep" = :n'), {"n": nature}).scalar_one())
+
+
+@router.get("/prochain")
+def next_number(nature: str = Query(pattern="^[DESTF]$"), db: Session = Depends(get_db)) -> dict[str, int]:
+    """The N° dépense the next entry of a nature gets, shown (read only) in the form: it is given at the save, under a
+    lock, so another user saving first takes it and this entry gets the following one (the number saved is returned)."""
+    try:
+        return {"num_dep": _next_number(db, nature)}
+    except SQLAlchemyError as exc:
+        raise _fail(exc) from exc
 
 
 # ---------------------------------------------------------------------------------------------
@@ -305,3 +321,166 @@ def expense_account_statement(
     depart = round(float(depart or 0), 3)
     return {"compte": dict(account), "solde_depart": depart, "total_debit": debit, "total_credit": credit,
             "solde": round(depart + credit - debit, 3), "items": items}
+
+
+# ---------------------------------------------------------------------------------------------
+# Saisie règlement sinistre / ristourne (legacy « SAISIE REGLEMENT SINISTRE »): a dépense technique (Typ_dep 'T')
+# ---------------------------------------------------------------------------------------------
+# As the legacy rows of TDepense: a ristourne (type T01, Nat_quit 'R') names the ristourne paid in num_quittance, objet
+# 'R' + its number, and its quittance is settled (solde less the amount, Date_Reglement the day); a sinistre (Nat_quit
+# 'S': T03 transport, T04 auto, T05 risques divers, T06 maladie) names the compagnie's N° sinistre in sinistre, objet
+# 'SIN' + it, and the file of « Gestion des sinistres » of that number gets Montant_Reglement = what was paid on it,
+# Date_Reglement and Regle. num_police is the N° police (the journal de dépense finds the compagnie by it), code_client
+# the police's client; it is paid from a technique account of Gestion des banques (Type_Dep 'T').
+TECH_TYPES_SQL = """
+    SELECT TRIM(code_type) AS code_type, TRIM(libelle) AS libelle,
+           COALESCE(NULLIF(TRIM(COALESCE(to_jsonb(t)->>'Nat_quit', to_jsonb(t)->>'nat_quit')), ''), '') AS nature
+    FROM dbo.ttype_dep t WHERE TRIM(typ_dep) = 'T' ORDER BY code_type
+"""
+
+
+@router.get("/technique/options")
+def technique_options(db: Session = Depends(get_db)) -> dict[str, Any]:
+    """The natures of dépense technique (ristourne, sinistres, expert, recours), the modes, the technique accounts of
+    Gestion des banques not archived (with their N° compte and compagnie) and the next N° dépense."""
+    try:
+        types = db.execute(text(TECH_TYPES_SQL)).mappings().all()
+        banks = db.execute(text(
+            'SELECT TRIM(code_banque) AS code_banque, TRIM(nom_banque) AS nom_banque, TRIM(num_compte_b) AS num_compte, '
+            '"Code_Compagnie" AS code_compagnie FROM dbo."TBanque" '
+            "WHERE TRIM(COALESCE(\"Type_Dep\", '')) = 'T' AND COALESCE(\"Archive\", FALSE) = FALSE ORDER BY code_banque"
+        )).mappings().all()
+        number = _next_number(db, "T")
+    except SQLAlchemyError as exc:
+        raise _fail(exc) from exc
+    return {"types": [dict(row) for row in types], "modes": [{"code": code, "libelle": label} for code, label in MODES.items()],
+            "banques": [dict(row) for row in banks], "prochain": number}
+
+
+@router.get("/technique/police")
+def technique_police(numero: str = Query(min_length=1, max_length=20), db: Session = Depends(get_db)) -> dict[str, Any]:
+    """The polices of a N° police (several clients may share one), each with its client, its compagnie, its ristournes
+    still to pay and its sinistres (Gestion des sinistres) with what was already paid on them."""
+    number = numero.strip()
+    try:
+        polices = db.execute(text("""
+            SELECT TRIM(p.num_int) AS num_int, TRIM(p.num_police) AS num_police, TRIM(p.code_client) AS code_client,
+                   TRIM(c.nom_client) AS nom_client, p.code_compagnie, TRIM(m.nom_compagnie) AS nom_compagnie, TRIM(p.etat) AS etat
+            FROM dbo."TPolice" p
+            LEFT JOIN LATERAL (SELECT nom_client FROM dbo."TClient" c WHERE TRIM(c.code_client) = TRIM(p.code_client) LIMIT 1) c ON TRUE
+            LEFT JOIN dbo."TCompagnie" m ON m.code_compagnie = p.code_compagnie
+            WHERE TRIM(p.num_police) = :n OR TRIM(p.num_int) = :n
+            ORDER BY (TRIM(p.num_police) = :n) DESC, p.effet DESC NULLS LAST LIMIT 20
+        """), {"n": number}).mappings().all()
+        out = []
+        for police in polices:
+            ristournes = db.execute(text("""
+                SELECT TRIM(num_quittance) AS numero, date_emission, montant_quittance AS montant, solde_quittance AS solde, TRIM(observation) AS observation
+                FROM dbo."TQuittance" WHERE TRIM(num_int) = :i AND TRIM(type_quittance) = 'R' AND COALESCE(solde_quittance, 0) > 0.0005
+                ORDER BY date_emission DESC NULLS LAST
+            """), {"i": police["num_int"]}).mappings().all()
+            sinistres = db.execute(text("""
+                SELECT TRIM(s."Num_Sinistre_Compagnie_Assure") AS numero, TRIM(s."Num_Sinistre_Agence") AS dossier, s."Date_Sinistre" AS date_sinistre,
+                       COALESCE(s."Regle", FALSE) AS regle,
+                       (SELECT COALESCE(SUM(d.mont_dep), 0) FROM dbo."TDepense" d WHERE TRIM(d."Typ_dep") = 'T'
+                          AND TRIM(d.sinistre) = TRIM(s."Num_Sinistre_Compagnie_Assure")) AS deja_regle
+                FROM dbo."Sinistre" s WHERE TRIM(s."Num_Int") = :i AND TRIM(COALESCE(s."Num_Sinistre_Compagnie_Assure", '')) <> ''
+                ORDER BY s."Date_Sinistre" DESC NULLS LAST
+            """), {"i": police["num_int"]}).mappings().all()
+            out.append({**_plain(police), "ristournes": [_plain(row) for row in ristournes], "sinistres": [_plain(row) for row in sinistres]})
+    except SQLAlchemyError as exc:
+        raise _fail(exc) from exc
+    if not out:
+        raise HTTPException(status_code=404, detail=f"Police {number} introuvable.")
+    return {"polices": out}
+
+
+class TechniqueCreate(BaseModel):
+    code_type: str = Field(min_length=1, max_length=10)
+    mode: str = Field(pattern=f"^[{MODE_CODES}]$")
+    date_dep: date
+    montant: float = Field(gt=0)
+    objet: str | None = Field(default=None, max_length=50)
+    code_banque: str = Field(min_length=1, max_length=15)
+    num_piece: str | None = Field(default=None, max_length=20)
+    date_piece: date | None = None
+    numero: str | None = Field(default=None, max_length=20)  # N° sinistre (compagnie), or N° ristourne for a ristourne
+    num_int: str | None = Field(default=None, max_length=20)  # the police chosen
+
+
+@router.post("/technique", status_code=201)
+def create_technique(payload: TechniqueCreate, user: dict[str, Any] = Depends(require_current_user), db: Session = Depends(get_db)) -> dict[str, Any]:
+    code_type = payload.code_type.strip()
+    numero = (payload.numero or "").strip()
+    piece = (payload.num_piece or "").strip()
+    try:
+        kind = next((row for row in db.execute(text(TECH_TYPES_SQL)).mappings() if row["code_type"] == code_type), None)
+        if kind is None:
+            raise HTTPException(status_code=422, detail="Nature de dépense technique inconnue.")
+        nature = kind["nature"]  # 'R' ristourne, 'S' sinistre, '' expert / recours
+        if db.execute(text('SELECT 1 FROM dbo."TBanque" WHERE TRIM(code_banque) = :c'), {"c": payload.code_banque.strip()}).first() is None:
+            raise HTTPException(status_code=422, detail=f"Compte banque {payload.code_banque} inconnu.")
+        police = None
+        if payload.num_int and payload.num_int.strip():
+            police = db.execute(text(
+                'SELECT TRIM(num_int) AS num_int, TRIM(num_police) AS num_police, TRIM(code_client) AS code_client FROM dbo."TPolice" WHERE TRIM(num_int) = :i'
+            ), {"i": payload.num_int.strip()}).mappings().first()
+            if police is None:
+                raise HTTPException(status_code=404, detail="Police introuvable : recherchez-la de nouveau.")
+        if nature in ("R", "S") and police is None:
+            raise HTTPException(status_code=422, detail="Choisissez la police : elle donne le client et la compagnie de la dépense.")
+        if nature in ("R", "S") and not numero:
+            raise HTTPException(status_code=422, detail="Renseignez le N° ristourne." if nature == "R" else "Renseignez le N° sinistre.")
+        if nature == "" and not (payload.objet or "").strip():
+            raise HTTPException(status_code=422, detail="Renseignez l'objet de la dépense (ex. EXPERT …).")
+        # Entries saved at the same time from several PCs get different numbers (lock held until the commit).
+        db.execute(text("SELECT pg_advisory_xact_lock(hashtext('dbo.TDepense.num_dep'))"))
+        montant = round(payload.montant, 3)
+        if nature == "R":
+            ristourne = db.execute(text(
+                "SELECT COALESCE(solde_quittance, 0) AS solde FROM dbo.\"TQuittance\" WHERE TRIM(num_quittance) = :q AND TRIM(num_int) = :i "
+                "AND TRIM(type_quittance) = 'R' FOR UPDATE"
+            ), {"q": numero, "i": police["num_int"]}).mappings().first()
+            if ristourne is None:
+                raise HTTPException(status_code=404, detail=f"Ristourne {numero} introuvable sur la police {police['num_police']}.")
+            if montant > float(ristourne["solde"]) + 0.0005:
+                raise HTTPException(status_code=422, detail=f"Montant trop élevé : il reste {float(ristourne['solde']):.3f} à payer sur la ristourne {numero}.")
+        if numero and piece and db.execute(text(
+            "SELECT 1 FROM dbo.\"TDepense\" WHERE TRIM(\"Typ_dep\") = 'T' AND TRIM(num_cheq) = :p "
+            "AND (TRIM(sinistre) = :n OR TRIM(num_quittance) = :n) LIMIT 1"
+        ), {"p": piece, "n": numero}).first():
+            raise HTTPException(status_code=409, detail=f"La pièce {piece} est déjà enregistrée pour le n° {numero}.")
+        number = _next_number(db, "T")
+        objet = (payload.objet or "").strip() or (f"R{numero}" if nature == "R" else f"SIN{numero}" if nature == "S" else "")
+        db.execute(text("""
+            INSERT INTO dbo."TDepense" (num_dep, "Typ_dep", date_dep, mont_dep, objet_dep, code_banque, num_cheq, date_cheq, code_client,
+                num_police, sinistre, num_quittance, mod_dep, code_type, "Comptabiliser", "Validation", "Montant_RS", "Create_User", "Create_Date")
+            VALUES (:num, 'T', :date_dep, :montant, :objet, :banque, :piece, :date_piece, :client, :police, :sinistre, :quittance,
+                :mode, :code_type, 'N', 'N', 0, :user, :now)
+        """), {
+            "num": number, "date_dep": payload.date_dep, "montant": montant, "objet": objet[:50], "banque": payload.code_banque.strip(),
+            "piece": piece or None, "date_piece": payload.date_piece or payload.date_dep, "client": ((police or {}).get("code_client") or "")[:8],
+            "police": ((police or {}).get("num_police") or None) and police["num_police"][:15],
+            "sinistre": numero[:20] if nature == "S" else "", "quittance": numero[:15] if nature == "R" else "",
+            "mode": payload.mode, "code_type": code_type, "user": str(user.get("sub") or "")[:20], "now": datetime.now().replace(microsecond=0),
+        })
+        if nature == "R":
+            db.execute(text("""
+                UPDATE dbo."TQuittance" SET solde_quittance = GREATEST(ROUND((COALESCE(solde_quittance, 0) - :m)::numeric, 3), 0), "Date_Reglement" = :d
+                WHERE TRIM(num_quittance) = :q AND TRIM(num_int) = :i AND TRIM(type_quittance) = 'R'
+            """), {"m": montant, "d": payload.date_dep, "q": numero, "i": police["num_int"]})
+        elif nature == "S":
+            db.execute(text("""
+                UPDATE dbo."Sinistre" s SET "Regle" = TRUE, "Date_Reglement" = :d,
+                    "Montant_Reglement" = (SELECT ROUND(COALESCE(SUM(d.mont_dep), 0)::numeric, 3) FROM dbo."TDepense" d
+                                           WHERE TRIM(d."Typ_dep") = 'T' AND TRIM(d.sinistre) = :n)
+                WHERE TRIM(s."Num_Sinistre_Compagnie_Assure") = :n AND TRIM(s."Num_Int") = :i
+            """), {"d": payload.date_dep, "n": numero, "i": police["num_int"]})
+        db.commit()
+    except HTTPException:
+        db.rollback()
+        raise
+    except SQLAlchemyError as exc:
+        db.rollback()
+        raise _fail(exc) from exc
+    return {"num_dep": number, "objet": objet}

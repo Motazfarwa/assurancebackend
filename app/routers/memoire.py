@@ -153,22 +153,30 @@ def bank_name(rib: str, label: str) -> str:
     return "Attijari Bank" if "ATTIJ" in (label or "").upper() or (len(digits) == 20 and digits.startswith("04")) else ""
 
 
+# Printed when « Bénéficiaire » is empty in Gestion des banques.
+DEFAULT_BENEFICIAIRE = "Assurance Jemmali"
+
+
 def company_rib(db: Session, rows: list[dict[str, Any]]) -> dict[str, str]:
-    """The account printed on the mémoire: the N° compte bancaire (rib) and the propriétaire (beneficiaire: prénom nom)
-    of the active technique account (Type_Dep 'T') of the mémoire's compagnie in « Gestion des banques » (TBanque);
-    an empty rib when there is none (the virement note is then left out)."""
+    """The account printed on the mémoire: the N° compte bancaire (rib), the « Bénéficiaire » and the « Banque de
+    l'agence » of the active technique account (Type_Dep 'T') of the mémoire's compagnie in « Gestion des banques »
+    (TBanque), as accountOf of EtatImpayeModal.js. Empty ones: Assurance Jemmali, and Attijari Bank for an account held
+    there (else no banque). An empty rib when there is no account (the virement note is then left out)."""
     company = next((row.get("code_compagnie") for row in rows if row.get("code_compagnie") is not None), None)
     if company is None:
         return {"rib": "", "beneficiaire": "", "banque": ""}
     ensure_proprietaire_columns(db)
     row = db.execute(text(
-        f'SELECT TRIM(num_compte_b) AS rib, TRIM(CONCAT_WS(\' \', NULLIF(TRIM(prenom_proprietaire), \'\'), NULLIF(TRIM(nom_proprietaire), \'\'))) AS beneficiaire, '
+        f'SELECT TRIM(num_compte_b) AS rib, TRIM(prenom_proprietaire) AS beneficiaire, TRIM(nom_proprietaire) AS banque, '
         f'CONCAT_WS(\' \', code_banque, nom_banque) AS label '
         f'FROM "{settings.db_schema}"."TBanque" '
         'WHERE "Code_Compagnie" = :c AND COALESCE("Archive", FALSE) = FALSE AND COALESCE(NULLIF(TRIM("Type_Dep"), \'\'), \'T\') = \'T\' '
         "AND COALESCE(TRIM(num_compte_b), '') <> '' ORDER BY code_banque LIMIT 1"), {"c": company}).mappings().first()
-    rib = (row or {}).get("rib") or ""
-    return {"rib": rib, "beneficiaire": (row or {}).get("beneficiaire") or "", "banque": bank_name(rib, (row or {}).get("label") or "") if rib else ""}
+    row = row or {}
+    rib = row.get("rib") or ""
+    if not rib:
+        return {"rib": "", "beneficiaire": "", "banque": ""}
+    return {"rib": rib, "beneficiaire": row.get("beneficiaire") or DEFAULT_BENEFICIAIRE, "banque": row.get("banque") or bank_name(rib, row.get("label") or "")}
 
 
 def memoire_pdf(client: dict[str, Any], rows: list[dict[str, Any]], account: dict[str, str] | None = None) -> bytes:
@@ -237,13 +245,14 @@ def memoire_pdf(client: dict[str, Any], rows: list[dict[str, Any]], account: dic
     if not rib:  # no account of the compagnie in Gestion des banques: no virement note (no RIB made up)
         return pdf.output()
     y += 18
-    # The virement note, small under the totals: framed, all in bold: the first sentence, the agency and its bank,
-    # the RIB in its own box, the bénéficiaire, the request for the ordre de virement, then the thanks.
+    # The virement note, small under the totals: framed, all in bold: the first sentence, then one row of boxes
+    # (Bénéficiaire, Banque, RIB), the request for the ordre de virement, then the thanks.
     size, step = 7.5, 10
-    lead = _wrap(MEMOIRE_REMARQUE[0], right - left - 20, size, True) + ["Assurance Jemmali"] + ([account["banque"]] if (account or {}).get("banque") else [])
+    lead = _wrap(MEMOIRE_REMARQUE[0], right - left - 20, size, True)
     request = _wrap(MEMOIRE_REMARQUE[2], right - left - 20, size, True)
     thanks = _wrap(MEMOIRE_REMARQUE[3], right - left - 20, size, True)
-    height = 12 + step * len(lead) + 24 + (step + 2 if beneficiaire else 0) + step * len(request) + 2 + step * len(thanks) + 2
+    cells = [(label, value) for label, value in (("BÉNÉFICIAIRE", beneficiaire), ("BANQUE", (account or {}).get("banque") or ""), ("RIB", rib)) if value]
+    height = 12 + step * len(lead) + 37 + step * len(request) + 2 + step * len(thanks) + 2
     if y + height > PAGE_H - 30:
         pdf.new_page()
         y = 50
@@ -253,15 +262,16 @@ def memoire_pdf(client: dict[str, Any], rows: list[dict[str, Any]], account: dic
     for line in lead:
         pdf.text(left + 10, y, line, size, bold=True)
         y += step
-    rib_width = pdf_width(rib, 9, True) + pdf_width("RIB", 6.5, True) + 24
-    pdf.box(left + 10, y - 2, rib_width, 16, fill=(1, 1, 1), stroke=0.4)
-    pdf.text(left + 17, y + 9, "RIB", 6.5, bold=True, color=(0.36, 0.42, 0.45))
-    pdf.text(left + 17 + pdf_width("RIB", 6.5, True) + 7, y + 9.5, rib, 9, bold=True)
-    y += 24
-    if beneficiaire:
-        pdf.text(left + 10, y, "Bénéficiaire :", size, bold=True)
-        pdf.text(left + 10 + pdf_width("Bénéficiaire :", size, True) + 5, y, beneficiaire, size + 0.5, bold=True)
-        y += step + 2
+    # each box: its label small above, its value in bold; the boxes share the width, the RIB's box the widest
+    x, gap, width = left + 10, 8, right - left - 20
+    weights = [1.35 if label == "RIB" else 1 for label, _ in cells]
+    for (label, value), weight in zip(cells, weights):
+        cell = (width - gap * (len(cells) - 1)) * weight / sum(weights)
+        pdf.box(x, y - 3, cell, 26, fill=(1, 1, 1), stroke=0.5)
+        pdf.text(x + 6, y + 5, label, 6, bold=True, color=(0.36, 0.42, 0.45))
+        pdf.text(x + 6, y + 17, fit(value, cell - 12, 9, True), 9, bold=True)
+        x += cell + gap
+    y += 37
     for line in request:
         pdf.text(left + 10, y, line, size, bold=True)
         y += step

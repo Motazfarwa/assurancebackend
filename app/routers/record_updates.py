@@ -1,5 +1,6 @@
 import json
 import random
+import re
 from datetime import datetime
 from typing import Any
 
@@ -78,11 +79,24 @@ class QuittanceUpdate(BaseModel):
     taxe: float | None = None
     timbre: float | None = None
     cout_attestation: float | None = None
-    observation: str | None = None
+    observation: str | None = Field(default=None, max_length=50)
+    # the other fields of the legacy form « GESTION DES QUITTANCES »
+    frais_quit: float | None = None  # Coût de contrat
+    transport: float | None = None
+    type_quittance: str | None = Field(default=None, pattern="^[PR]$")
+    num_attestation: str | None = Field(default=None, max_length=50)
+    tne: bool | None = None
+    re: bool | None = None
+    avenant: bool | None = None
+    infoquittance: str | None = Field(default=None, max_length=200)  # Informations supplémentaires
 
 
 # API field -> actual column name where the column is mixed-case.
-QUITTANCE_COLUMNS = {"periode": "Periode", "taxe": "Taxe", "date_reglement": "Date_Reglement", "date_m": "Date_M"}
+QUITTANCE_COLUMNS = {"periode": "Periode", "taxe": "Taxe", "date_reglement": "Date_Reglement", "date_m": "Date_M",
+                     "num_attestation": "Num_Attestation", "tne": "TNE", "re": "RE", "avenant": "AV"}
+QUITTANCE_FLAGS = ("tne", "re", "avenant")  # 'O' / 'N'
+QUITTANCE_AMOUNTS = (("prime_net", "La prime nette"), ("frais_quit", "Le coût de contrat"), ("taxe", "La taxe"), ("timbre", "Le timbre"),
+                     ("cout_attestation", "Le FSSR"), ("transport", "Le transport"))
 
 
 def _update_row(db: Session, table_name: str, key_column: str, key_value: str, values: dict[str, Any], column_names: dict[str, str] | None = None) -> None:
@@ -164,7 +178,29 @@ def update_quittance(num_quittance: str, payload: QuittanceUpdate, user: dict[st
     for key, label in (("prime_total", "La prime totale"), ("montant_quittance", "Le montant de la quittance")):
         if key in values and (values[key] is None or values[key] < 0):
             raise HTTPException(status_code=422, detail=f"{label} est obligatoire et ne peut pas être négatif(ve).")
+    for key, label in QUITTANCE_AMOUNTS:
+        if values.get(key) is not None and values[key] < 0 and not (key == "prime_net" and values.get("type_quittance") == "R"):
+            raise HTTPException(status_code=422, detail=f"{label} ne peut pas être négatif(ve).")
+    if values.get("periode") and not re.fullmatch(r"(0[1-9]|1[0-2])/[0-9]{4}", values["periode"].strip()):
+        raise HTTPException(status_code=422, detail="Débitée le : le mois et l’année (MM/AAAA).")
+    if "tc" in values and values["tc"] not in (None, "", "T", "C"):
+        raise HTTPException(status_code=422, detail="TC : T (terme) ou C (comptant).")
     _employee_commission_only(db, user, "TQuittance", "num_quittance", num_quittance, values, ("commission", "observation"))
+    for key in QUITTANCE_FLAGS:
+        if key in values:
+            values[key] = "O" if values[key] else "N"
+    for key in ("num_attestation", "observation", "infoquittance", "periode"):
+        if key in values:
+            values[key] = (values[key] or "").strip()
+    # a ristourne has no T/C, as in the legacy data (Réception comptant lists it so); a prime keeps or gets one
+    if "type_quittance" in values or "tc" in values:
+        current = db.execute(text('SELECT TRIM(COALESCE(tc, \'\')) AS tc, TRIM(COALESCE(type_quittance, \'\')) AS type FROM dbo."TQuittance" WHERE TRIM(num_quittance) = :n'),
+                             {"n": num_quittance.strip()}).first()
+        kind = values.get("type_quittance") or (current.type if current is not None else "")
+        if kind == "R":
+            values["tc"] = ""
+        elif current is not None and not (values.get("tc") if "tc" in values else current.tc):
+            raise HTTPException(status_code=422, detail="Choisissez le TC de la prime : T (terme) ou C (comptant).")
     # the solde follows the montant: what is already paid on the quittance stays paid
     if "montant_quittance" in values and "solde_quittance" not in values:
         row = db.execute(text(
@@ -213,6 +249,7 @@ class QuittanceCreate(BaseModel):
     tne: bool = False
     re: bool = False
     avenant: bool = False
+    infoquittance: str | None = Field(default=None, max_length=200)  # Informations supplémentaires
 
 
 @router.post("/quittances", status_code=201)
@@ -235,10 +272,10 @@ def create_quittance(payload: QuittanceCreate, db: Session = Depends(get_db)) ->
             text(
                 'INSERT INTO dbo."TQuittance" (num_quittance, num_int, code_client, code_branche, date_saisie, date_emission, echeance, '
                 'tc, "Periode", prime_net, prime_total, commission, montant_quittance, solde_quittance, "Date_Reglement", "Date_M", observation, type_quittance, '
-                'frais_quit, "Taxe", timbre, cout_attestation, transport, "Num_Attestation", "TNE", "RE", "AV") '
+                'frais_quit, "Taxe", timbre, cout_attestation, transport, "Num_Attestation", "TNE", "RE", "AV", infoquittance) '
                 "VALUES (:num_quittance, :num_int, :code_client, :code_branche, :date_saisie, :date_emission, :echeance, "
                 ":tc, :periode, :prime_net, :prime_total, :commission, :montant_quittance, :solde_quittance, :date_reglement, :date_m, :observation, :type_quittance, "
-                ":frais_quit, :taxe, :timbre, :cout_attestation, :transport, :num_attestation, :tne, :re, :avenant)"
+                ":frais_quit, :taxe, :timbre, :cout_attestation, :transport, :num_attestation, :tne, :re, :avenant, :infoquittance)"
             ),
             {
                 "num_quittance": number, "num_int": payload.num_int.strip(), "code_client": payload.code_client.strip(),
@@ -256,6 +293,7 @@ def create_quittance(payload: QuittanceCreate, db: Session = Depends(get_db)) ->
                 "observation": (payload.observation or "").strip(), "type_quittance": payload.type_quittance,
                 "num_attestation": (payload.num_attestation or "").strip(),
                 "tne": "O" if payload.tne else "N", "re": "O" if payload.re else "N", "avenant": "O" if payload.avenant else "N",
+                "infoquittance": (payload.infoquittance or "").strip() or None,
             },
         )
         db.commit()
@@ -266,3 +304,18 @@ def create_quittance(payload: QuittanceCreate, db: Session = Depends(get_db)) ->
         db.rollback()
         raise HTTPException(status_code=503, detail=f"Enregistrement impossible : {str(getattr(exc, 'orig', exc))[:250]}") from exc
     return {"num_quittance": number}
+
+
+@router.get("/quittances/{num_quittance}/attestations")
+def quittance_attestations(num_quittance: str, db: Session = Depends(get_db)) -> list[dict[str, Any]]:
+    """The attestations of a quittance (legacy table RQuittance_Attestation, the cancelled ones left out), as the
+    « Attestation » list of the legacy form."""
+    try:
+        rows = db.execute(text(
+            'SELECT TRIM("Num_Attestation") AS num_attestation, TRIM("Observation") AS observation, "Date_Attestation" AS date_attestation '
+            'FROM dbo."RQuittance_Attestation" WHERE TRIM("Num_Quittance") = :n AND COALESCE(TRIM("Annule"), \'N\') <> \'O\' '
+            'ORDER BY "Date_Attestation" DESC NULLS LAST'
+        ), {"n": num_quittance.strip()}).mappings().all()
+    except SQLAlchemyError as exc:
+        raise HTTPException(status_code=503, detail="Attestations indisponibles.") from exc
+    return [{**dict(row), "date_attestation": row["date_attestation"].isoformat() if row["date_attestation"] else None} for row in rows]
