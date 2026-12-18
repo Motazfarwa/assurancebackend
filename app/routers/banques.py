@@ -37,7 +37,31 @@ def ensure_proprietaire_columns(db: Session) -> None:
     account holder, e.g. Assurance Jemmali); both are printed with the RIB on the mémoire de règlement."""
     db.execute(text('ALTER TABLE dbo."TBanque" ADD COLUMN IF NOT EXISTS nom_proprietaire varchar(60), '
                     'ADD COLUMN IF NOT EXISTS prenom_proprietaire varchar(60)'))
+    # the N° compte holds a whole RIB written with its spaces (23 characters: 04 076 1610094992211 63), the legacy column 20
+    size = db.execute(text("SELECT character_maximum_length FROM information_schema.columns "
+                           "WHERE table_schema = 'dbo' AND table_name = 'TBanque' AND column_name = 'num_compte_b'")).scalar()
+    if size is not None and size < RIB_LENGTH:
+        db.execute(text(f'ALTER TABLE dbo."TBanque" ALTER COLUMN num_compte_b TYPE varchar({RIB_LENGTH})'))
     db.commit()
+
+
+# A Tunisian RIB: bank (2) · agence (3) · account (13) · key (2), written with a space between them: 23 characters.
+RIB_LENGTH = 23
+RIB_FORMAT = re.compile(r"\d{2} \d{3} \d{13} \d{2}")
+
+
+def check_rib(value: str | None, current: str | None = None) -> None:
+    """A N° compte typed or changed must be a whole RIB whose key is right; one already kept (legacy, often partial
+    such as « ATB 20 1107 0090 33 ») is left as it is when it is not changed."""
+    typed = (value or "").strip()
+    if not typed or typed == (current or "").strip():
+        return
+    if not RIB_FORMAT.fullmatch(typed):
+        raise HTTPException(status_code=422, detail="Le N° compte bancaire doit comporter 23 caractères, espaces compris : "
+                                                    "20 chiffres écrits 04 076 1610094992211 63.")
+    rib = typed.replace(" ", "")
+    if 97 - (int(rib[:18]) * 100) % 97 != int(rib[18:]):
+        raise HTTPException(status_code=422, detail="N° compte bancaire : la clé RIB (les 2 derniers chiffres) ne correspond pas. Vérifiez le numéro.")
 # Tables whose rows point to an account: such an account is archived, not deleted.
 USED_IN = (("TRegCli", "règlements clients"), ("TDepense", "dépenses"))
 
@@ -45,7 +69,7 @@ USED_IN = (("TRegCli", "règlements clients"), ("TDepense", "dépenses"))
 class BanqueIn(BaseModel):
     code_banque: str = Field(min_length=1, max_length=50)
     nom_banque: str = Field(min_length=1, max_length=50)
-    num_compte_b: str | None = Field(default=None, max_length=20)
+    num_compte_b: str | None = Field(default=None, max_length=RIB_LENGTH)
     credit_ini: float = 0
     date_ini: date | None = None
     type_dep: Literal["T", "D", "F"] = "T"
@@ -98,6 +122,7 @@ def create_banque(payload: BanqueIn, db: Session = Depends(get_db)) -> dict[str,
     code = payload.code_banque.strip().upper()
     if _get(db, code):
         raise HTTPException(status_code=409, detail=f"Le code banque {code} existe déjà.")
+    check_rib(payload.num_compte_b)
     values = _values(payload, db)
     try:
         db.execute(
@@ -119,8 +144,10 @@ def create_banque(payload: BanqueIn, db: Session = Depends(get_db)) -> dict[str,
 def update_banque(code: str, payload: BanqueIn, db: Session = Depends(get_db)) -> dict[str, Any]:
     """The code is the key used by règlements and dépenses: it cannot be changed. Débit / crédit en cours are
     maintained by the operations and are not edited here."""
-    if not _get(db, code):
+    current = _get(db, code)
+    if not current:
         raise HTTPException(status_code=404, detail="Banque introuvable.")
+    check_rib(payload.num_compte_b, current["num_compte_b"])
     values = _values(payload, db)
     try:
         db.execute(
