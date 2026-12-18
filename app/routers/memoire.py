@@ -27,9 +27,9 @@ from sqlalchemy.orm import Session
 from app.auth import require_current_user
 from app.config import settings
 from app import whatsapp_robot
-from app.agences import AGENCES, agence_of_user, email_sender
+from app.agences import AGENCES, agence_of_user, agence_of_ville, clients_restricted_to, email_sender
 from app.database import get_db
-from app.pdf_simple import PAGE_H, PAGE_W, Pdf, fit, text_width as pdf_width
+from app.pdf_simple import PAGE_H, PAGE_W, Pdf, text_width as pdf_width
 from app.routers.banques import ensure_proprietaire_columns
 from app.routers.impayes import unpaid_statement
 
@@ -67,7 +67,8 @@ def _term(row: dict[str, Any]) -> str:
 def _rows(db: Session, code: str, piece: str, date_debut: date | None, date_fin: date | None, code_compagnie: int | None,
           tc: str | None = None) -> list[dict[str, Any]]:
     body = unpaid_statement(code_client=code, nom_client="", piece=piece, date_debut=date_debut, date_fin=date_fin, type_client="",
-                            code_compagnie=code_compagnie, mise_en_demeure=False, limit=5000, tc=tc or "", debitee="", db=db)
+                            code_compagnie=code_compagnie, mise_en_demeure=False, limit=5000, tc=tc or "", debitee="",
+                            user={}, db=db)  # the client's agency is checked by _client_of_user before
     return top_company(body["items"])
 
 
@@ -86,10 +87,30 @@ def top_company(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return best
 
 
+def rib_display(rib: str) -> str:
+    """The RIB as printed on the mémoire: its digits by 4, joined by « - » (0407-6161-0094-9921-4664) to be read easily;
+    a N° holding letters (an old partial one, « ATB 20 1107 0090 33 ») is printed as kept."""
+    value = (rib or "").strip()
+    digits = re.sub(r"\D", "", value)
+    if not digits or re.search(r"[^\d\s-]", value):
+        return value
+    return "-".join(digits[index:index + 4] for index in range(0, len(digits), 4))
+
+
 def _wrap(value: str, width: float, size: float, bold: bool = False) -> list[str]:
+    """The text on as many lines as it needs within the width, never cut: a word longer than the width is split."""
     lines: list[str] = []
     line = ""
+    words: list[str] = []
     for word in value.split():
+        while pdf_width(word, size, bold) > width and len(word) > 1:
+            cut = len(word) - 1
+            while cut > 1 and pdf_width(word[:cut], size, bold) > width:
+                cut -= 1
+            words.append(word[:cut])
+            word = word[cut:]
+        words.append(word)
+    for word in words:
         candidate = f"{line} {word}".strip()
         if line and pdf_width(candidate, size, bold) > width:
             lines.append(line)
@@ -97,6 +118,15 @@ def _wrap(value: str, width: float, size: float, bold: bool = False) -> list[str
         else:
             line = candidate
     return lines + ([line] if line else [])
+
+
+def _client_of_user(db: Session, code: str, user: dict[str, Any]) -> dict[str, Any]:
+    """The client, when the user may see it: a user of the Hammamet agency only the clients of Hammamet / Mrezga."""
+    client = _client(db, code)
+    agence = clients_restricted_to(db, user)
+    if agence and agence_of_ville(client.get("ville")) != agence:
+        raise HTTPException(status_code=403, detail=f"Le client {code} n’est pas un client de l’agence {AGENCES[agence]['nom']}.")
+    return client
 
 
 def _client(db: Session, code: str) -> dict[str, Any]:
@@ -209,8 +239,10 @@ def memoire_pdf(client: dict[str, Any], rows: list[dict[str, Any]], account: dic
     for label, value in (("Client :", f"{str(client.get('code_client') or '').strip()}  {name}"), ("Adresse :", client.get("adresse")),
                          ("Ville :", client.get("ville")), ("Code postal :", client.get("cp"))):
         pdf.text(left + 12, y, label, 9, bold=True)
-        pdf.text(left + 110, y, fit(str(value if value is not None else "—").strip() or "—", 380, 9), 9)
-        y += 14
+        for line in _wrap(str(value if value is not None else "—").strip() or "—", right - left - 110, 9) or ["—"]:
+            pdf.text(left + 110, y, line, 9)
+            y += 12
+        y += 2
     y += 8
     companies: dict[str, list[dict[str, Any]]] = {}
     for row in rows:
@@ -222,16 +254,19 @@ def memoire_pdf(client: dict[str, Any], rows: list[dict[str, Any]], account: dic
         pdf.text(left + 12, y + 4, f"Compagnie : {company}", 10, bold=True)
         y = table_head(y + 12)
         for row in items:
-            if y > PAGE_H - 60:
-                pdf.new_page()
-                y = table_head(50)
             values = [row.get("num_int") or "", _term(row), _date(row.get("echeance")), _money(row.get("montant_quittance")),
                       _money(row.get("solde")), row.get("risque") or "", row.get("observation") or ""]
-            for (label, x, width, align), value in zip(cols, values):
-                shown = fit(str(value), width - 8, 8)
-                pdf.text(x + width - 4 if align == "right" else x + 4, y + 11, shown, 8, align=align)
-            pdf.line(left, y + 16, right, y + 16, gray=0.85)
-            y += 16
+            # every value whole: a long risque / observation goes on more lines and the row grows
+            cells = [_wrap(str(value), width - 8, 8) for (label, x, width, align), value in zip(cols, values)]
+            height = 6 + 10 * max(1, *(len(lines) for lines in cells))
+            if y + height > PAGE_H - 40:
+                pdf.new_page()
+                y = table_head(50)
+            for (label, x, width, align), lines in zip(cols, cells):
+                for index, line in enumerate(lines):
+                    pdf.text(x + width - 4 if align == "right" else x + 4, y + 11 + index * 10, line, 8, align=align)
+            pdf.line(left, y + height, right, y + height, gray=0.85)
+            y += height
         pdf.box(left, y, right - left, 16, fill=(0.97, 0.98, 0.98), stroke=0.75)
         pdf.text(left + 4, y + 11, "Total compagnie", 8, bold=True)
         pdf.text(338 - 4, y + 11, _money(sum(float(r.get("solde") or 0) for r in items)), 8, bold=True, align="right")
@@ -251,8 +286,15 @@ def memoire_pdf(client: dict[str, Any], rows: list[dict[str, Any]], account: dic
     lead = _wrap(MEMOIRE_REMARQUE[0], right - left - 20, size, True)
     request = _wrap(MEMOIRE_REMARQUE[2], right - left - 20, size, True)
     thanks = _wrap(MEMOIRE_REMARQUE[3], right - left - 20, size, True)
-    cells = [(label, value) for label, value in (("BÉNÉFICIAIRE", beneficiaire), ("BANQUE", (account or {}).get("banque") or ""), ("RIB", rib)) if value]
-    height = 12 + step * len(lead) + 37 + step * len(request) + 2 + step * len(thanks) + 2
+    cells = [(label, value) for label, value in (("BÉNÉFICIAIRE", beneficiaire), ("BANQUE", (account or {}).get("banque") or ""), ("RIB", rib_display(rib))) if value]
+    # each box: its label small above, its value in bold, whole (on more lines when long); the boxes share the width, the
+    # RIB's box the widest, and take the height of the longest value
+    gap, inner = 8, right - left - 20
+    weights = [1.35 if label == "RIB" else 1 for label, _ in cells]
+    widths = [(inner - gap * (len(cells) - 1)) * weight / sum(weights) for weight in weights]
+    texts = [_wrap(value, cell - 12, 9, True) for (label, value), cell in zip(cells, widths)]
+    box = 15 + 11 * max(len(lines) for lines in texts)
+    height = 12 + step * len(lead) + box + 11 + step * len(request) + 2 + step * len(thanks) + 2
     if y + height > PAGE_H - 30:
         pdf.new_page()
         y = 50
@@ -262,16 +304,14 @@ def memoire_pdf(client: dict[str, Any], rows: list[dict[str, Any]], account: dic
     for line in lead:
         pdf.text(left + 10, y, line, size, bold=True)
         y += step
-    # each box: its label small above, its value in bold; the boxes share the width, the RIB's box the widest
-    x, gap, width = left + 10, 8, right - left - 20
-    weights = [1.35 if label == "RIB" else 1 for label, _ in cells]
-    for (label, value), weight in zip(cells, weights):
-        cell = (width - gap * (len(cells) - 1)) * weight / sum(weights)
-        pdf.box(x, y - 3, cell, 26, fill=(1, 1, 1), stroke=0.5)
+    x = left + 10
+    for (label, _), cell, lines in zip(cells, widths, texts):
+        pdf.box(x, y - 3, cell, box, fill=(1, 1, 1), stroke=0.5)
         pdf.text(x + 6, y + 5, label, 6, bold=True, color=(0.36, 0.42, 0.45))
-        pdf.text(x + 6, y + 17, fit(value, cell - 12, 9, True), 9, bold=True)
+        for index, line in enumerate(lines):
+            pdf.text(x + 6, y + 17 + index * 11, line, 9, bold=True)
         x += cell + gap
-    y += 37
+    y += box + 11
     for line in request:
         pdf.text(left + 10, y, line, size, bold=True)
         y += step
@@ -329,8 +369,8 @@ def _file_name(code: str) -> str:
 
 
 @router.get("/{code_client}/contacts")
-def client_contacts(code_client: str, db: Session = Depends(get_db)) -> dict[str, Any]:
-    client = _client(db, code_client.strip())
+def client_contacts(code_client: str, user: dict[str, Any] = Depends(require_current_user), db: Session = Depends(get_db)) -> dict[str, Any]:
+    client = _client_of_user(db, code_client.strip(), user)
     return {"code_client": str(client.get("code_client") or "").strip(), "nom_client": str(client.get("nom_client") or "").strip(), **contacts_of(client)}
 
 
@@ -342,10 +382,11 @@ def memoire_download(
     date_fin: date | None = None,
     code_compagnie: int | None = None,
     tc: str = Query(default="", pattern="^(|C|T)$"),
+    user: dict[str, Any] = Depends(require_current_user),
     db: Session = Depends(get_db),
 ) -> Response:
     code = code_client.strip()
-    client = _client(db, code)
+    client = _client_of_user(db, code, user)
     rows = _rows(db, code, piece, date_debut, date_fin, code_compagnie, tc)
     return Response(memoire_pdf(client, rows, company_rib(db, rows)), media_type="application/pdf",
                     headers={"Content-Disposition": f'attachment; filename="{_file_name(code)}"'})
@@ -443,7 +484,7 @@ def send_memoire(code_client: str, payload: Envoi, user: dict[str, Any] = Depend
     """Sent from the WhatsApp number or the email address of the user's agency (its lieu: Tunis, Hammamet)."""
     code = code_client.strip()
     agence = agence_of_user(db, user)
-    client = _client(db, code)
+    client = _client_of_user(db, code, user)
     rows = _rows(db, code, payload.piece, payload.date_debut, payload.date_fin, payload.code_compagnie, payload.tc)
     if not rows:
         raise HTTPException(status_code=422, detail="Aucune quittance impayée : il n’y a pas de mémoire de règlement à envoyer.")

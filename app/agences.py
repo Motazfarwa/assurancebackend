@@ -29,6 +29,26 @@ def agence_key(value: Any) -> str:
     return DEFAULT_AGENCE
 
 
+# The clients of the Hammamet agency: those whose ville is Hammamet or Mrezga, however it is written (HAMMAMET NORD,
+# HAMMAMET 8050, HAMMAET, MREZGA, M'RAZGA, MREZGUA); a client of any other ville is of Tunis. Hammam-Lif, Hammam Sousse,
+# Mhamdia… are not Hammamet. The ville is the mémoire's: the first address of the client's file, else its second one.
+HAMMAMET_VILLE_SQL = r"(^|[^[:alpha:]])(h+a+m+a*m*e*t|m'*[[:space:]]*r[ae]z+gu?a)"
+HAMMAMET_VILLE = re.compile(r"(^|[^a-z])(h+a+m+a*m*e*t|m'*\s*r[ae]z+gu?a)", re.IGNORECASE)
+
+
+def agence_of_ville(ville: Any) -> str:
+    """The agency of a client, from its ville."""
+    return "hammamet" if HAMMAMET_VILLE.search(str(ville or "")) else DEFAULT_AGENCE
+
+
+def clients_restricted_to(db: Session, user: dict[str, Any]) -> str | None:
+    """The agency whose clients only the user sees in the État des impayés and the mémoires de règlement: Hammamet for a
+    user of that agency (its lieu), None (all the clients) for the administrator and the users of Tunis."""
+    if str(user.get("sub", "")).strip().casefold() == "admin":
+        return None
+    return "hammamet" if agence_of_user(db, user) == "hammamet" else None
+
+
 def lieu_of(value: Any) -> str:
     """The lieu stored for a user: the name of its agency."""
     return AGENCES[agence_key(value)]["nom"]

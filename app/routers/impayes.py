@@ -6,6 +6,7 @@ from sqlalchemy import MetaData, Table, and_, bindparam, func, or_, select, text
 from sqlalchemy.exc import NoSuchTableError, OperationalError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from app.agences import HAMMAMET_VILLE_SQL, clients_restricted_to
 from app.auth import require_current_user
 from app.config import settings
 from app.database import get_db
@@ -272,6 +273,7 @@ def unpaid_statement(
     # "O" débitées (the quittance has its période: a terme, or a comptant validated in Réception comptant), "N" non
     # débitées (a comptant still sans période), "" both
     debitee: str = Query(default="", pattern="^(|O|N)$"),
+    user: dict[str, Any] = Depends(require_current_user),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     """Etat des impayés, read live from TQuittance (TTempEtatImpaye is only a print buffer of the legacy software).
@@ -355,6 +357,8 @@ def unpaid_statement(
         WHERE (:nom = '' OR c.nom_client ILIKE :nom_like)
           AND (:type_client = '' OR TRIM(c."Type_Client") = :type_client)
           AND (CAST(:compagnie AS integer) IS NULL OR COALESCE(p.code_compagnie, q.cie_bordereau) = CAST(:compagnie AS integer))
+          -- a user of the Hammamet agency: only its clients (ville Hammamet or Mrezga)
+          AND (CAST(:agence AS text) IS NULL OR COALESCE(CASE WHEN {FIRST_ADDRESS} THEN TRIM(c.ville) ELSE TRIM(c.ville_b) END, '') ~* :ville_hammamet)
         -- Clients by code, ascending as numbers (the codes are text: shorter first, then alphabetical).
         ORDER BY LENGTH(TRIM(q.code_client)), TRIM(q.code_client), k.nom_compagnie, q.echeance
         LIMIT :limit
@@ -362,6 +366,7 @@ def unpaid_statement(
     params = {
         "piece": piece, "code": code_client.strip(), "nom": nom_client.strip(), "nom_like": _name_pattern(nom_client),
         "type_client": type_client, "compagnie": code_compagnie, "mise": mise_en_demeure, "limit": limit, "tc": tc, "debitee": debitee,
+        "agence": clients_restricted_to(db, user), "ville_hammamet": HAMMAMET_VILLE_SQL,
         "debut": datetime.combine(date_debut, time.min) if date_debut else None,
         "fin": datetime.combine(date_fin + timedelta(days=1), time.min) if date_fin else None,
     }
