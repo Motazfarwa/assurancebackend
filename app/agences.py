@@ -41,11 +41,21 @@ def agence_of_ville(ville: Any) -> str:
     return "hammamet" if HAMMAMET_VILLE.search(str(ville or "")) else DEFAULT_AGENCE
 
 
+# Who sees which clients in the État des impayés and the mémoires de règlement (user names as in Administration →
+# Utilisateurs, any case): the clients of both agencies, or those of one agency only.
+ALL_AGENCES_USERS = {"admin", "bouazzi m."}
+AGENCE_OF_USERS = {"may m.": "hammamet", "maaoui e.": "tunis"}
+
+
 def clients_restricted_to(db: Session, user: dict[str, Any]) -> str | None:
-    """The agency whose clients only the user sees in the État des impayés and the mémoires de règlement: Hammamet for a
-    user of that agency (its lieu), None (all the clients) for the administrator and the users of Tunis."""
-    if str(user.get("sub", "")).strip().casefold() == "admin":
+    """The agency whose clients only the user sees in the État des impayés and the mémoires de règlement: None (all the
+    clients) for the administrator and Bouazzi M.; Hammamet for May M.; Tunis for Maaoui E.; for another user, Hammamet
+    when its lieu is Hammamet, else all the clients."""
+    name = str(user.get("sub", "")).strip().casefold()
+    if name in ALL_AGENCES_USERS:
         return None
+    if name in AGENCE_OF_USERS:
+        return AGENCE_OF_USERS[name]
     return "hammamet" if agence_of_user(db, user) == "hammamet" else None
 
 

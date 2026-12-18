@@ -121,7 +121,7 @@ def _wrap(value: str, width: float, size: float, bold: bool = False) -> list[str
 
 
 def _client_of_user(db: Session, code: str, user: dict[str, Any]) -> dict[str, Any]:
-    """The client, when the user may see it: a user of the Hammamet agency only the clients of Hammamet / Mrezga."""
+    """The client, when the user may see it: a user of one agency only the clients of that agency (by their ville)."""
     client = _client(db, code)
     agence = clients_restricted_to(db, user)
     if agence and agence_of_ville(client.get("ville")) != agence:
@@ -481,9 +481,10 @@ def _send_whatsapp(number: str, message: str, pdf: bytes, name: str) -> None:
 
 @router.post("/{code_client}/envoyer")
 def send_memoire(code_client: str, payload: Envoi, user: dict[str, Any] = Depends(require_current_user), db: Session = Depends(get_db)) -> dict[str, Any]:
-    """Sent from the WhatsApp number or the email address of the user's agency (its lieu: Tunis, Hammamet)."""
+    """Sent from the WhatsApp number or the email address of the user's agency: the one whose clients only it sees
+    (May M.: Hammamet, Maaoui E.: Tunis), else its lieu (Tunis, Hammamet)."""
     code = code_client.strip()
-    agence = agence_of_user(db, user)
+    agence = clients_restricted_to(db, user) or agence_of_user(db, user)
     client = _client_of_user(db, code, user)
     rows = _rows(db, code, payload.piece, payload.date_debut, payload.date_fin, payload.code_compagnie, payload.tc)
     if not rows:

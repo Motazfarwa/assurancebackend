@@ -357,8 +357,10 @@ def unpaid_statement(
         WHERE (:nom = '' OR c.nom_client ILIKE :nom_like)
           AND (:type_client = '' OR TRIM(c."Type_Client") = :type_client)
           AND (CAST(:compagnie AS integer) IS NULL OR COALESCE(p.code_compagnie, q.cie_bordereau) = CAST(:compagnie AS integer))
-          -- a user of the Hammamet agency: only its clients (ville Hammamet or Mrezga)
-          AND (CAST(:agence AS text) IS NULL OR COALESCE(CASE WHEN {FIRST_ADDRESS} THEN TRIM(c.ville) ELSE TRIM(c.ville_b) END, '') ~* :ville_hammamet)
+          -- a user of one agency: only its clients (Hammamet: ville Hammamet or Mrezga; Tunis: any other ville)
+          AND (CAST(:agence AS text) IS NULL
+               OR (COALESCE(CASE WHEN {FIRST_ADDRESS} THEN TRIM(c.ville) ELSE TRIM(c.ville_b) END, '') ~* :ville_hammamet)
+                  = (CAST(:agence AS text) = 'hammamet'))
         -- Clients by code, ascending as numbers (the codes are text: shorter first, then alphabetical).
         ORDER BY LENGTH(TRIM(q.code_client)), TRIM(q.code_client), k.nom_compagnie, q.echeance
         LIMIT :limit
