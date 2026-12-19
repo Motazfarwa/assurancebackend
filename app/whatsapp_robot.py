@@ -298,7 +298,8 @@ class Robot:
         return bool(self.thread and self.thread.is_alive()) or has_session(self.agence)
 
     def send_document(self, number: str, pdf: bytes, filename: str, caption: str) -> None:
-        """The PDF with the message as caption, to the client's WhatsApp (raises when the robot is not connected)."""
+        """The message, then the PDF under it (pièce jointe at the bottom), to the client's WhatsApp (raises when the robot
+        is not connected). A caption would put the PDF above the text: the two are sent one after the other."""
         connected = False
         try:
             connected = bool(self.client is not None and self.client.is_connected)
@@ -323,7 +324,9 @@ class Robot:
         if not getattr(jid, "User", ""):
             from neonize.utils import build_jid
             jid = build_jid(number)
-        response = client.send_document(jid, pdf, caption=caption[:1000] or None, filename=filename, mimetype="application/pdf")
+        if caption.strip():
+            client.send_message(jid, caption)
+        response = client.send_document(jid, pdf, filename=filename, mimetype="application/pdf")
         logger.info("WhatsApp robot %s: mémoire sent to %s@%s (message %s)", self.agence, jid.User, jid.Server, getattr(response, "ID", "?"))
 
 

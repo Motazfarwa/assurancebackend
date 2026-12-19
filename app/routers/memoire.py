@@ -468,8 +468,13 @@ def _send_whatsapp(number: str, message: str, pdf: bytes, name: str) -> None:
                 {"type": "body", "parameters": [{"type": "text", "text": flat}]},
             ]}}
     else:
-        body = {"messaging_product": "whatsapp", "to": number, "type": "document",
-                "document": {"id": media, "filename": name, "caption": message[:1000]}}
+        # the message first, then the PDF under it (a caption would put the PDF above the text)
+        if message.strip():
+            text_answer = httpx.post(f"{base}/messages", headers=auth, timeout=30,
+                                     json={"messaging_product": "whatsapp", "to": number, "type": "text", "text": {"body": message[:4096]}})
+            if text_answer.status_code >= 300:
+                raise RuntimeError(text_answer.text[:300])
+        body = {"messaging_product": "whatsapp", "to": number, "type": "document", "document": {"id": media, "filename": name}}
     answer = httpx.post(f"{base}/messages", headers=auth, timeout=30, json=body)
     if answer.status_code >= 300:
         try:
