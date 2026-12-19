@@ -37,7 +37,7 @@ def ensure_proprietaire_columns(db: Session) -> None:
     account holder, e.g. Assurance Jemmali); both are printed with the RIB on the mémoire de règlement."""
     db.execute(text('ALTER TABLE dbo."TBanque" ADD COLUMN IF NOT EXISTS nom_proprietaire varchar(60), '
                     'ADD COLUMN IF NOT EXISTS prenom_proprietaire varchar(60)'))
-    # the N° compte holds a whole RIB written with its spaces (23 characters: 04 076 1610094992211 63), the legacy column 20
+    # the N° compte holds a whole RIB written by 4 with its spaces (24 characters: 0407 6161 0094 9922 1163), the legacy column 20
     size = db.execute(text("SELECT character_maximum_length FROM information_schema.columns "
                            "WHERE table_schema = 'dbo' AND table_name = 'TBanque' AND column_name = 'num_compte_b'")).scalar()
     if size is not None and size < RIB_LENGTH:
@@ -45,20 +45,22 @@ def ensure_proprietaire_columns(db: Session) -> None:
     db.commit()
 
 
-# A Tunisian RIB: bank (2) · agence (3) · account (13) · key (2), written with a space between them: 23 characters.
-RIB_LENGTH = 23
-RIB_FORMAT = re.compile(r"\d{2} \d{3} \d{13} \d{2}")
+# A Tunisian RIB of 20 digits, written by 4 with a space between them as on the mémoire de règlement (0407 6161 0094
+# 9922 1163): 24 characters, spaces included.
+RIB_LENGTH = 24
+RIB_FORMAT = re.compile(r"\d{4}( \d{4}){4}")
 
 
 def check_rib(value: str | None, current: str | None = None) -> None:
     """A N° compte typed or changed must be a whole RIB whose key is right; one already kept (legacy, often partial
     such as « ATB 20 1107 0090 33 ») is left as it is when it is not changed."""
     typed = (value or "").strip()
-    if not typed or typed == (current or "").strip():
+    kept = (current or "").strip()
+    if not typed or typed == kept or (re.sub(r"\D", "", kept) and re.sub(r"\D", "", typed) == re.sub(r"\D", "", kept) and not re.search(r"[^\d\s-]", typed + kept)):
         return
     if not RIB_FORMAT.fullmatch(typed):
-        raise HTTPException(status_code=422, detail="Le N° compte bancaire doit comporter 23 caractères, espaces compris : "
-                                                    "20 chiffres écrits 04 076 1610094992211 63.")
+        raise HTTPException(status_code=422, detail="Le N° compte bancaire doit comporter 24 caractères, espaces compris : "
+                                                    "20 chiffres écrits par 4, 0407 6161 0094 9922 1163.")
     rib = typed.replace(" ", "")
     if 97 - (int(rib[:18]) * 100) % 97 != int(rib[18:]):
         raise HTTPException(status_code=422, detail="N° compte bancaire : la clé RIB (les 2 derniers chiffres) ne correspond pas. Vérifiez le numéro.")

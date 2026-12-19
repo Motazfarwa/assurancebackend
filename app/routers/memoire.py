@@ -88,13 +88,14 @@ def top_company(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def rib_display(rib: str) -> str:
-    """The RIB as printed on the mémoire: its digits by 4, joined by « - » (0407-6161-0094-9921-4664) to be read easily;
+    """The RIB as printed on the mémoire: its digits by 4, separated by a space (0407 6161 0094 9921 4664), as in Gestion
+    des banques;
     a N° holding letters (an old partial one, « ATB 20 1107 0090 33 ») is printed as kept."""
     value = (rib or "").strip()
     digits = re.sub(r"\D", "", value)
     if not digits or re.search(r"[^\d\s-]", value):
         return value
-    return "-".join(digits[index:index + 4] for index in range(0, len(digits), 4))
+    return " ".join(digits[index:index + 4] for index in range(0, len(digits), 4))
 
 
 def _wrap(value: str, width: float, size: float, bold: bool = False) -> list[str]:
