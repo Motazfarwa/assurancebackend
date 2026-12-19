@@ -43,15 +43,20 @@ def agence_of_ville(ville: Any) -> str:
 
 # Who sees which clients in the État des impayés and the mémoires de règlement (user names as in Administration →
 # Utilisateurs, any case): the clients of both agencies, or those of one agency only.
-ALL_AGENCES_USERS = {"admin", "bouazzi m."}
-AGENCE_OF_USERS = {"may m.": "hammamet", "maaoui e.": "tunis"}
+# Names compared by their letters only (« Bouazzi M. », « BOUAZZI M », « bouazzi » are the same).
+ALL_AGENCES_USERS = {"admin", "bouazzim", "bouazzi"}
+AGENCE_OF_USERS = {"maym": "hammamet", "may": "hammamet", "maaouie": "tunis", "maaoui": "tunis"}
+
+
+def _letters(value: Any) -> str:
+    return re.sub(r"[^a-z]", "", str(value or "").lower())
 
 
 def clients_restricted_to(db: Session, user: dict[str, Any]) -> str | None:
     """The agency whose clients only the user sees in the État des impayés and the mémoires de règlement: None (all the
     clients) for the administrator and Bouazzi M.; Hammamet for May M.; Tunis for Maaoui E.; for another user, Hammamet
     when its lieu is Hammamet, else all the clients."""
-    name = str(user.get("sub", "")).strip().casefold()
+    name = _letters(user.get("sub"))
     if name in ALL_AGENCES_USERS:
         return None
     if name in AGENCE_OF_USERS:
