@@ -339,7 +339,10 @@ def unpaid_statement(
                CASE WHEN :piece = 'avec' THEN q.solde_quittance - COALESCE(i.montant, 0) ELSE q.solde_quittance END AS solde,
                COALESCE(NULLIF(TRIM(p.risque), ''), '') AS risque, TRIM(q.observation) AS observation,
                COALESCE(p.code_compagnie, q.cie_bordereau) AS code_compagnie, TRIM(k.nom_compagnie) AS nom_compagnie, TRIM(b.nom_branche) AS nom_branche,
-               COALESCE(b.nom_branche ILIKE '%AUTO%', FALSE) OR (b.nom_branche IS NULL AND p.num_imat IS NOT NULL) AS automobile
+               COALESCE(b.nom_branche ILIKE '%AUTO%', FALSE) OR (b.nom_branche IS NULL AND p.num_imat IS NOT NULL) AS automobile,
+               -- the branch's Nature Tarif (Tables des branches): « A » Automobile; its policies show their immatriculation
+               UPPER(TRIM(b."Nature_Tarif")) = 'A' AS nature_auto,
+               CASE WHEN UPPER(TRIM(b."Nature_Tarif")) = 'A' THEN NULLIF(TRIM(p.num_imat), '') END AS immatriculation
         FROM q
         LEFT JOIN "{schema}"."TClient" c ON TRIM(c.code_client) = TRIM(q.code_client)
         LEFT JOIN instance i ON i.num_quittance = TRIM(q.num_quittance)
@@ -348,7 +351,7 @@ def unpaid_statement(
         LEFT JOIN "{schema}"."TCompagnie" k ON k.code_compagnie = COALESCE(p.code_compagnie, q.cie_bordereau)
         -- The policy's branch, else the company's longest branch code the policy number starts with.
         LEFT JOIN LATERAL (
-            SELECT x.nom_branche FROM "{schema}"."TBranche" x
+            SELECT x.nom_branche, x."Nature_Tarif" FROM "{schema}"."TBranche" x
             WHERE x.code_compagnie = p.code_compagnie
               AND (TRIM(x.code_branche) = p.code_branche OR (LENGTH(TRIM(x.code_branche)) >= 2 AND p.num_int LIKE TRIM(x.code_branche) || '%'))
             ORDER BY TRIM(x.code_branche) = COALESCE(p.code_branche, '') DESC, LENGTH(TRIM(x.code_branche)) DESC

@@ -213,9 +213,13 @@ def memoire_pdf(client: dict[str, Any], rows: list[dict[str, Any]], account: dic
     """The Mémoire de règlement as on screen: the agency, the client, its unpaid quittances by compagnie, the totals."""
     pdf = Pdf()
     left, right = 40, PAGE_W - 40
-    # columns: N° Police, TC, Échéance, Prime, Solde, Risque, Observation (x, width, alignment)
-    cols = [("N° Police", 40, 78, "left"), ("TC", 118, 42, "left"), ("Échéance", 160, 54, "left"), ("Prime", 214, 62, "right"),
-            ("Solde", 276, 62, "right"), ("Risque", 344, 110, "left"), ("Observation", 454, 101, "left")]
+    # columns: N° Police, TC, Échéance, Prime, Solde, Risque, Observation (key, x, width, alignment); a compagnie with
+    # automobile policies (Nature Tarif « A ») has an Immatriculation column too
+    plain = [("N° Police", 40, 78, "left"), ("TC", 118, 42, "left"), ("Échéance", 160, 54, "left"), ("Prime", 214, 62, "right"),
+             ("Solde", 276, 62, "right"), ("Risque", 344, 110, "left"), ("Observation", 454, 101, "left")]
+    auto = [("N° Police", 40, 68, "left"), ("Immatriculation", 108, 64, "left"), ("TC", 172, 46, "left"), ("Échéance", 218, 50, "left"),
+            ("Prime", 268, 54, "right"), ("Solde", 322, 54, "right"), ("Risque", 376, 94, "left"), ("Observation", 470, 85, "left")]
+    cols = plain
 
     def header() -> float:
         for index, line in enumerate(AGENCY):
@@ -252,10 +256,13 @@ def memoire_pdf(client: dict[str, Any], rows: list[dict[str, Any]], account: dic
             pdf.new_page()
             y = 50
         pdf.text(left + 12, y + 4, f"Compagnie : {company}", 10, bold=True)
+        cols = auto if any(row.get("nature_auto") for row in items) else plain
         y = table_head(y + 12)
         for row in items:
             values = [row.get("num_int") or "", _term(row), _date(row.get("echeance")), _money(row.get("montant_quittance")),
                       _money(row.get("solde")), row.get("risque") or "", row.get("observation") or ""]
+            if cols is auto:
+                values.insert(1, row.get("immatriculation") or ("—" if row.get("nature_auto") else ""))
             # every value whole: a long risque / observation goes on more lines and the row grows
             cells = [_wrap(str(value), width - 8, 8) for (label, x, width, align), value in zip(cols, values)]
             height = 6 + 10 * max(1, *(len(lines) for lines in cells))
@@ -269,7 +276,8 @@ def memoire_pdf(client: dict[str, Any], rows: list[dict[str, Any]], account: dic
             y += height
         pdf.box(left, y, right - left, 16, fill=(0.97, 0.98, 0.98), stroke=0.75)
         pdf.text(left + 4, y + 11, "Total compagnie", 8, bold=True)
-        pdf.text(338 - 4, y + 11, _money(sum(float(r.get("solde") or 0) for r in items)), 8, bold=True, align="right")
+        solde_col = next(col for col in cols if col[0] == "Solde")
+        pdf.text(solde_col[1] + solde_col[2] - 4, y + 11, _money(sum(float(r.get("solde") or 0) for r in items)), 8, bold=True, align="right")
         y += 30
     if y > PAGE_H - 50:
         pdf.new_page()
