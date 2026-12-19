@@ -7,6 +7,7 @@ from sqlalchemy.exc import NoSuchTableError, OperationalError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.agences import HAMMAMET_VILLE_SQL, clients_restricted_to
+from app.routers.clients import ensure_contact_columns
 from app.auth import require_current_user
 from app.config import settings
 from app.database import get_db
@@ -287,7 +288,11 @@ def unpaid_statement(
     policy with a registration plate is automobile."""
     if date_debut and date_fin and date_debut > date_fin:
         raise HTTPException(status_code=422, detail="La date de début doit précéder la date de fin.")
+    ensure_contact_columns(db)  # agence_rattachement
     schema = settings.db_schema
+    # the client's agency: the one it is « rattaché » to in its file, else the one of its ville (Hammamet / Mrezga)
+    agence_sql = (f"COALESCE(NULLIF(LOWER(TRIM(c.agence_rattachement)), ''), CASE WHEN COALESCE(CASE WHEN {FIRST_ADDRESS} "
+                  "THEN TRIM(c.ville) ELSE TRIM(c.ville_b) END, '') ~* :ville_hammamet THEN 'hammamet' ELSE 'tunis' END)")
     sql = f"""
         WITH instance AS (
             SELECT TRIM(r."Num_Quittance") AS num_quittance, SUM(r."Montant_Reglement") AS montant,
@@ -333,6 +338,7 @@ def unpaid_statement(
                CASE WHEN {FIRST_ADDRESS} THEN TRIM(c.adresse) ELSE TRIM(c.adresse_b) END AS adresse,
                CASE WHEN {FIRST_ADDRESS} THEN TRIM(c.ville) ELSE TRIM(c.ville_b) END AS ville,
                CASE WHEN {FIRST_ADDRESS} THEN c.cp ELSE c.cp_b END AS cp, TRIM(c."Type_Client") AS type_client,
+               {agence_sql} AS agence,
                TRIM(q.num_quittance) AS num_quittance, TRIM(q.num_int) AS num_int, TRIM(q.tc) AS tc, TRIM(q."Periode") AS periode,
                q.echeance, q.montant_quittance, q.solde_quittance, COALESCE(i.montant, 0) AS en_instance, i.pieces,
                COALESCE(g.montant, 0) AS regle, g.date_reglement,
@@ -340,9 +346,12 @@ def unpaid_statement(
                COALESCE(NULLIF(TRIM(p.risque), ''), '') AS risque, TRIM(q.observation) AS observation,
                COALESCE(p.code_compagnie, q.cie_bordereau) AS code_compagnie, TRIM(k.nom_compagnie) AS nom_compagnie, TRIM(b.nom_branche) AS nom_branche,
                COALESCE(b.nom_branche ILIKE '%AUTO%', FALSE) OR (b.nom_branche IS NULL AND p.num_imat IS NOT NULL) AS automobile,
-               -- the branch's Nature Tarif (Tables des branches): « A » Automobile; its policies show their immatriculation
-               UPPER(TRIM(b."Nature_Tarif")) = 'A' AS nature_auto,
-               CASE WHEN UPPER(TRIM(b."Nature_Tarif")) = 'A' THEN NULLIF(TRIM(p.num_imat), '') END AS immatriculation
+               -- the branch's Nature Tarif (Tables des branches): « A » Automobile; its policies show their immatriculation.
+               -- A policy whose branch is not found (none in the Tables des branches) but which has an immatriculation is
+               -- an automobile one too.
+               COALESCE(UPPER(TRIM(b."Nature_Tarif")) = 'A', b."Nature_Tarif" IS NULL AND b.nom_branche IS NULL AND p.num_imat IS NOT NULL) AS nature_auto,
+               CASE WHEN UPPER(TRIM(b."Nature_Tarif")) = 'A' OR (b.nom_branche IS NULL AND b."Nature_Tarif" IS NULL)
+                    THEN NULLIF(TRIM(p.num_imat), '') END AS immatriculation
         FROM q
         LEFT JOIN "{schema}"."TClient" c ON TRIM(c.code_client) = TRIM(q.code_client)
         LEFT JOIN instance i ON i.num_quittance = TRIM(q.num_quittance)
@@ -360,10 +369,8 @@ def unpaid_statement(
         WHERE (:nom = '' OR c.nom_client ILIKE :nom_like)
           AND (:type_client = '' OR TRIM(c."Type_Client") = :type_client)
           AND (CAST(:compagnie AS integer) IS NULL OR COALESCE(p.code_compagnie, q.cie_bordereau) = CAST(:compagnie AS integer))
-          -- a user of one agency: only its clients (Hammamet: ville Hammamet or Mrezga; Tunis: any other ville)
-          AND (CAST(:agence AS text) IS NULL
-               OR (COALESCE(CASE WHEN {FIRST_ADDRESS} THEN TRIM(c.ville) ELSE TRIM(c.ville_b) END, '') ~* :ville_hammamet)
-                  = (CAST(:agence AS text) = 'hammamet'))
+          -- a user of one agency: only its clients (rattachés to it, else by their ville)
+          AND (CAST(:agence AS text) IS NULL OR {agence_sql} = CAST(:agence AS text))
         -- Clients by code, ascending as numbers (the codes are text: shorter first, then alphabetical).
         ORDER BY LENGTH(TRIM(q.code_client)), TRIM(q.code_client), k.nom_compagnie, q.echeance
         LIMIT :limit

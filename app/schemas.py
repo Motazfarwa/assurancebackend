@@ -16,6 +16,8 @@ class ClientInput(BaseModel):
     emails_bureau: list[dict[str, str]] | None = None
     # how the client receives its mémoire de règlement: 'email' or 'whatsapp'
     type_envoi: str | None = Field(default=None, pattern="^(email|whatsapp)$")
+    # « Client rattaché à l'agence »: its mémoires de règlement are those of that agency
+    agence_rattachement: str | None = Field(default=None, pattern="^(tunis|hammamet)$")
     nom_client: str | None = None
     profession: str | None = None
     adresse: str | None = None

@@ -33,7 +33,9 @@ def ensure_contact_columns(db: Session) -> None:
             "ADD COLUMN IF NOT EXISTS telephones_domicile jsonb, ADD COLUMN IF NOT EXISTS emails_domicile jsonb, "
             "ADD COLUMN IF NOT EXISTS telephones_bureau jsonb, ADD COLUMN IF NOT EXISTS emails_bureau jsonb, "
             # how the client receives its mémoire de règlement and the other messages: 'email' or 'whatsapp'
-            "ADD COLUMN IF NOT EXISTS type_envoi varchar(10)"
+            "ADD COLUMN IF NOT EXISTS type_envoi varchar(10), "
+            # « Client rattaché à l'agence »: 'tunis' or 'hammamet' (none: the agency of its ville, app/agences.py)
+            "ADD COLUMN IF NOT EXISTS agence_rattachement varchar(10)"
         ))
         db.commit()
     except SQLAlchemyError:

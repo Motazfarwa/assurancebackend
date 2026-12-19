@@ -27,10 +27,11 @@ from sqlalchemy.orm import Session
 from app.auth import require_current_user
 from app.config import settings
 from app import whatsapp_robot
-from app.agences import AGENCES, agence_of_user, agence_of_ville, clients_restricted_to, email_sender
+from app.agences import AGENCES, agence_of_client, agence_of_user, clients_restricted_to, email_sender
 from app.database import get_db
 from app.pdf_simple import PAGE_H, PAGE_W, Pdf, text_width as pdf_width
 from app.routers.banques import ensure_proprietaire_columns
+from app.routers.clients import ensure_contact_columns
 from app.routers.impayes import unpaid_statement
 
 router = APIRouter(prefix="/api/impayes-agence/memoire", tags=["Mémoire de règlement"], dependencies=[Depends(require_current_user)])
@@ -122,10 +123,12 @@ def _wrap(value: str, width: float, size: float, bold: bool = False) -> list[str
 
 
 def _client_of_user(db: Session, code: str, user: dict[str, Any]) -> dict[str, Any]:
-    """The client, when the user may see it: a user of one agency only the clients of that agency (by their ville)."""
+    """The client, when the user may see it: a user of one agency only the clients of that agency (rattachés to it,
+    else by their ville)."""
+    ensure_contact_columns(db)  # agence_rattachement
     client = _client(db, code)
     agence = clients_restricted_to(db, user)
-    if agence and agence_of_ville(client.get("ville")) != agence:
+    if agence and agence_of_client(client) != agence:
         raise HTTPException(status_code=403, detail=f"Le client {code} n’est pas un client de l’agence {AGENCES[agence]['nom']}.")
     return client
 

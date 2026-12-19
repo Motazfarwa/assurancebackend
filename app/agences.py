@@ -52,6 +52,12 @@ def _letters(value: Any) -> str:
     return re.sub(r"[^a-z]", "", str(value or "").lower())
 
 
+def agence_of_client(client: dict[str, Any]) -> str:
+    """The agency of a client: the one it is « rattaché » to in its file, else the one of its ville."""
+    chosen = str(client.get("agence_rattachement") or "").strip().lower()
+    return chosen if chosen in AGENCES else agence_of_ville(client.get("ville"))
+
+
 def clients_restricted_to(db: Session, user: dict[str, Any]) -> str | None:
     """The agency whose clients only the user sees in the État des impayés and the mémoires de règlement: None (all the
     clients) for the administrator and Bouazzi M.; Hammamet for May M.; Tunis for Maaoui E.; for another user, Hammamet
