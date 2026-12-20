@@ -812,18 +812,9 @@ def cash_sheet(
 
 
 def _add_pending(db: Session, compagnie: int, day: date, journals: list[dict[str, Any]], expenses: list[dict[str, Any]]) -> None:
-    """Adds to the feuille of `day` the lines its journals still have to declare (see cash_sheet)."""
-    pending = [line for line in _receipts(db, compagnie, day, False, regles=True)
-               if not line["comptabilise"] and not line["hors_journal"]]
-    if pending:
-        row = next((item for item in journals if str(item["jour"])[:10] == day.isoformat()), None)
-        if row is None:
-            row = {"jour": day.isoformat(), "quittances": 0, "primes": 0.0, "tq": 0, "commission": 0.0, "frais": 0}
-            journals.append(row)
-        row["quittances"] = int(row["quittances"] or 0) + len({line["num_quittance"] for line in pending})
-        row["primes"] = round(float(row["primes"] or 0) + sum(line["montant"] for line in pending), 3)
-        row["commission"] = round(float(row["commission"] or 0) + sum(float(line["comm"] or 0) for line in pending), 3)
-        row["a_declarer"] = len(pending)
+    """Adds to the feuille of `day` the dépenses its journal still has to comptabiliser (see cash_sheet). The encaissements
+    are only those ticked in the journal d'encaissement (a tick comptabilises the quittance on the journal date, read by
+    CASH_RECEIPTS_SQL): its « Montant à déclarer ». A quittance paid but not ticked is not on the feuille."""
     for line in _expenses(db, compagnie, day, False, None, pending_from=_pending_start(day)):
         if not line["comptabilise"]:
             expenses.append({"num_dep": line["num_dep"], "nature": line["nature"], "jour": day.isoformat(), "date_dep": line["date_dep"],
@@ -1638,8 +1629,9 @@ def validate_cash_sheet(payload: ValiderFeuille, user: dict[str, Any] = Depends(
         if _cash_validation(db, payload.compagnie, jour):
             raise HTTPException(status_code=409, detail=f"La feuille de caisse du {jour.strftime('%d/%m/%Y')} de cette compagnie est déjà validée.")
         numbers = sorted({n.strip() for n in payload.quittances if n.strip()}) if payload.quittances is not None else None
-        # only a journal day (the 15th, the end of the month) declares what is still to declare, as its feuille shows
-        receipts = [] if numbers == [] or not _is_period_end(jour) else [
+        # The encaissements are declared by their tick in the journal d'encaissement (its « Montant à déclarer », the
+        # feuille's encaissements): « Valider » declares only quittances named explicitly, never every one still to declare.
+        receipts = [] if not numbers or not _is_period_end(jour) else [
             line for line in _receipts(db, payload.compagnie, jour, False, numbers, regles=True)
             if not line["comptabilise"] and not line["hors_journal"]
         ]
