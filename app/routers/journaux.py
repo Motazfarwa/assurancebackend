@@ -303,6 +303,9 @@ CASH_VALIDATED_DDL = [
     # the agency account of the company and the cheque the feuille is paid with, given at the validation
     'ALTER TABLE dbo."TFeuilleCaisseValide" ADD COLUMN IF NOT EXISTS code_banque varchar(15)',
     'ALTER TABLE dbo."TFeuilleCaisseValide" ADD COLUMN IF NOT EXISTS num_cheque varchar(30)',
+    # several cheques (their N° joined by « , »), and « Virement »: the feuille is also paid by an ordre de virement
+    'ALTER TABLE dbo."TFeuilleCaisseValide" ALTER COLUMN num_cheque TYPE varchar(300)',
+    'ALTER TABLE dbo."TFeuilleCaisseValide" ADD COLUMN IF NOT EXISTS virement boolean NOT NULL DEFAULT FALSE',
     # The ticks of the journal d'encaissement of a day (every line is ticked until it is unticked): kept so the journal
     # of that day shows the same choice when it is opened again, and used by "Valider" on the feuille of that day.
     """CREATE TABLE IF NOT EXISTS dbo."TJournalChoix" (
@@ -1580,9 +1583,12 @@ class ValiderFeuille(BaseModel):
     # The lines chosen in the journal d'encaissement / de dépense; null: every line still to declare.
     quittances: list[str] | None = Field(default=None, max_length=5000)
     depenses: list[int] | None = Field(default=None, max_length=5000)
-    # the agency bank account of the company (TBanque) and the N° of the cheque the feuille is paid with
+    # the agency bank account of the company (TBanque) and the N° of the cheques the feuille is paid with (num_cheque:
+    # one, as before; num_cheques: several); virement: paid (also) by an ordre de virement, then no cheque is required
     code_banque: str = Field(min_length=1, max_length=15)
-    num_cheque: str = Field(min_length=1, max_length=30)
+    num_cheque: str = Field(default="", max_length=30)
+    num_cheques: list[str] = Field(default_factory=list, max_length=10)
+    virement: bool = False
 
 
 COMPANY_ACCOUNTS_SQL = """
@@ -1613,9 +1619,13 @@ def validate_cash_sheet(payload: ValiderFeuille, user: dict[str, Any] = Depends(
     _ensure_validated(db)
     name = str(user.get("sub", ""))[:50]
     jour = payload.jour
-    code_banque, num_cheque = payload.code_banque.strip(), payload.num_cheque.strip()
-    if not code_banque or not num_cheque:
-        raise HTTPException(status_code=422, detail="Choisissez le compte bancaire et saisissez le N° du chèque.")
+    code_banque = payload.code_banque.strip()
+    cheques = list(dict.fromkeys(n.strip() for n in [payload.num_cheque, *payload.num_cheques] if n and n.strip()))
+    if any(len(n) > 30 for n in cheques):
+        raise HTTPException(status_code=422, detail="Un N° de chèque a au plus 30 caractères.")
+    num_cheque = ", ".join(cheques)
+    if not code_banque or (not cheques and not payload.virement):
+        raise HTTPException(status_code=422, detail="Choisissez le compte bancaire et saisissez le N° du chèque (ou cochez Virement).")
     try:
         accounts = {row["code_banque"] for row in db.execute(text(COMPANY_ACCOUNTS_SQL), {"c": str(payload.compagnie)}).mappings().all()}
     except SQLAlchemyError as exc:
@@ -1658,12 +1668,12 @@ def validate_cash_sheet(payload: ValiderFeuille, user: dict[str, Any] = Depends(
         day_expenses = db.execute(text(CASH_EXPENSES_SQL), sheet).mappings().all()
         db.execute(text(
             'INSERT INTO dbo."TFeuilleCaisseValide" (code_compagnie, jour, quittances, encaissements, depenses, montant_depenses, utilisateur, date_saisie, '
-            'code_banque, num_cheque) '
-            "VALUES (:c, :j, :q, :e, :n, :m, :u, now() AT TIME ZONE 'Africa/Tunis', :b, :ch)"
+            'code_banque, num_cheque, virement) '
+            "VALUES (:c, :j, :q, :e, :n, :m, :u, now() AT TIME ZONE 'Africa/Tunis', :b, :ch, :v)"
         ), {"c": payload.compagnie, "j": jour, "q": sum(int(row["quittances"] or 0) for row in day_receipts),
             "e": round(sum(float(row["primes"] or 0) for row in day_receipts), 3),
             "n": len(day_expenses), "m": round(sum(float(row["montant"] or 0) for row in day_expenses), 3), "u": name,
-            "b": code_banque, "ch": num_cheque})
+            "b": code_banque, "ch": num_cheque or None, "v": payload.virement})
         validation = _cash_validation(db, payload.compagnie, jour)
         db.commit()
     except SQLAlchemyError as exc:
