@@ -221,11 +221,11 @@ def memoire_pdf(client: dict[str, Any], rows: list[dict[str, Any]], account: dic
     pdf = Pdf()
     left, right = 40, PAGE_W - 40
     # columns: N° Police, TC, Échéance, Prime, Solde, Risque, Observation (key, x, width, alignment); a compagnie with
-    # automobile policies (Nature Tarif « A ») has an Immatriculation column too
-    plain = [("N° Police", 40, 78, "left"), ("TC", 118, 42, "left"), ("Échéance", 160, 54, "left"), ("Prime", 214, 62, "right"),
-             ("Solde", 276, 62, "right"), ("Risque", 344, 110, "left"), ("Observation", 454, 101, "left")]
-    auto = [("N° Police", 40, 68, "left"), ("Immatriculation", 108, 64, "left"), ("TC", 172, 46, "left"), ("Échéance", 218, 50, "left"),
-            ("Prime", 268, 54, "right"), ("Solde", 322, 54, "right"), ("Risque", 376, 94, "left"), ("Observation", 470, 85, "left")]
+    # automobile policies (Nature Tarif « A ») has an Immatriculation column too, between Risque and Observation
+    plain = [("N° Police", 40, 78, "left"), ("TC", 118, 44, "left"), ("Échéance", 162, 54, "left"), ("Prime", 216, 62, "right"),
+             ("Solde", 278, 62, "right"), ("Risque", 340, 120, "left"), ("Observation", 460, 95, "left")]
+    auto = [("N° Police", 40, 72, "left"), ("TC", 112, 44, "left"), ("Échéance", 156, 52, "left"), ("Prime", 208, 56, "right"),
+            ("Solde", 264, 56, "right"), ("Risque", 320, 96, "left"), ("Immatriculation", 416, 66, "left"), ("Observation", 482, 73, "left")]
     cols = plain
 
     def header() -> float:
@@ -269,7 +269,7 @@ def memoire_pdf(client: dict[str, Any], rows: list[dict[str, Any]], account: dic
             values = [row.get("num_int") or "", _term(row), _date(row.get("echeance")), _money(row.get("montant_quittance")),
                       _money(row.get("solde")), row.get("risque") or "", row.get("observation") or ""]
             if cols is auto:
-                values.insert(1, row.get("immatriculation") or ("—" if row.get("nature_auto") else ""))
+                values.insert(6, row.get("immatriculation") or ("—" if row.get("nature_auto") else ""))
             # every value whole: a long risque / observation goes on more lines and the row grows
             cells = [_wrap(str(value), width - 8, 8) for (label, x, width, align), value in zip(cols, values)]
             height = 6 + 10 * max(1, *(len(lines) for lines in cells))
