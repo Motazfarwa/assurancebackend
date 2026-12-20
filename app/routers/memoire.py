@@ -70,22 +70,8 @@ def _rows(db: Session, code: str, piece: str, date_debut: date | None, date_fin:
     body = unpaid_statement(code_client=code, nom_client="", piece=piece, date_debut=date_debut, date_fin=date_fin, type_client="",
                             code_compagnie=code_compagnie, mise_en_demeure=False, limit=5000, tc=tc or "", debitee="",
                             user={}, db=db)  # the client's agency is checked by _client_of_user before
-    return top_company(body["items"])
-
-
-def top_company(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """A client with quittances at several compagnies: the mémoire shows only the compagnie with the highest amount to
-    pay (the first one on a tie), as on screen."""
-    companies: dict[str, list[dict[str, Any]]] = {}
-    for row in rows:
-        companies.setdefault(row.get("nom_compagnie") or "Sans compagnie", []).append(row)
-    if len(companies) < 2:
-        return rows
-    best: list[dict[str, Any]] = []
-    for items in companies.values():
-        if not best or sum(float(r.get("solde") or 0) for r in items) > sum(float(r.get("solde") or 0) for r in best) + 0.0005:
-            best = items
-    return best
+    # every compagnie of the client: the mémoire holds all its unpaid quittances (its total is the état's)
+    return body["items"]
 
 
 def rib_display(rib: str) -> str:
@@ -216,8 +202,22 @@ def company_rib(db: Session, rows: list[dict[str, Any]]) -> dict[str, str]:
     return {"rib": rib, "beneficiaire": row.get("beneficiaire") or DEFAULT_BENEFICIAIRE, "banque": row.get("banque") or bank_name(rib, row.get("label") or "")}
 
 
-def memoire_pdf(client: dict[str, Any], rows: list[dict[str, Any]], account: dict[str, str] | None = None) -> bytes:
-    """The Mémoire de règlement as on screen: the agency, the client, its unpaid quittances by compagnie, the totals."""
+def company_ribs(db: Session, rows: list[dict[str, Any]]) -> list[tuple[str, dict[str, str]]]:
+    """The account of each compagnie of the mémoire (company_rib), in the order of its tables: (compagnie, account), the
+    compagnies without an account in Gestion des banques left out (no RIB made up)."""
+    companies: dict[str, list[dict[str, Any]]] = {}
+    for row in rows:
+        companies.setdefault(row.get("nom_compagnie") or "Sans compagnie", []).append(row)
+    found = [(name, company_rib(db, items)) for name, items in companies.items()]
+    return [(name, account) for name, account in found if account.get("rib")]
+
+
+def memoire_pdf(client: dict[str, Any], rows: list[dict[str, Any]],
+                account: dict[str, str] | list[tuple[str, dict[str, str]]] | None = None) -> bytes:
+    """The Mémoire de règlement as on screen: the agency, the client, its unpaid quittances by compagnie, the totals, and
+    the account of each compagnie (company_ribs; one account alone: a dict)."""
+    accounts = [("", account)] if isinstance(account, dict) else list(account or [])
+    accounts = [(name, item) for name, item in accounts if (item or {}).get("rib")]
     pdf = Pdf()
     left, right = 40, PAGE_W - 40
     # columns: N° Police, TC, Échéance, Prime, Solde, Risque, Observation (key, x, width, alignment); a compagnie with
@@ -290,26 +290,29 @@ def memoire_pdf(client: dict[str, Any], rows: list[dict[str, Any]], account: dic
         pdf.new_page()
         y = 50
     pdf.text(right, y, f"Total client  {_money(sum(float(r.get('solde') or 0) for r in rows))} TND", 11, bold=True, align="right")
-    rib = (account or {}).get("rib") or ""
-    beneficiaire = (account or {}).get("beneficiaire") or ""
-    if not rib:  # no account of the compagnie in Gestion des banques: no virement note (no RIB made up)
+    if not accounts:  # no account of the compagnies in Gestion des banques: no virement note (no RIB made up)
         return pdf.output()
     y += 18
     # The virement note, small under the totals: framed, all in bold: the first sentence, then one row of boxes
-    # (Bénéficiaire, Banque, RIB), the request for the ordre de virement, then the thanks.
+    # (Bénéficiaire, Banque, RIB) per compagnie (its name first when there are several), the request for the ordre de
+    # virement, then the thanks.
     size, step = 7.5, 10
     lead = _wrap(MEMOIRE_REMARQUE[0], right - left - 20, size, True)
     request = _wrap(MEMOIRE_REMARQUE[2], right - left - 20, size, True)
     thanks = _wrap(MEMOIRE_REMARQUE[3], right - left - 20, size, True)
-    cells = [(label, value) for label, value in (("BÉNÉFICIAIRE", beneficiaire), ("BANQUE", (account or {}).get("banque") or ""), ("RIB", rib_display(rib))) if value]
-    # each box: its label small above, its value in bold, whole (on more lines when long); the boxes share the width, the
-    # RIB's box the widest, and take the height of the longest value
     gap, inner = 8, right - left - 20
-    weights = [1.35 if label == "RIB" else 1 for label, _ in cells]
-    widths = [(inner - gap * (len(cells) - 1)) * weight / sum(weights) for weight in weights]
-    texts = [_wrap(value, cell - 12, 9, True) for (label, value), cell in zip(cells, widths)]
-    box = 15 + 11 * max(len(lines) for lines in texts)
-    height = 12 + step * len(lead) + box + 11 + step * len(request) + 2 + step * len(thanks) + 2
+    boxes = []  # per compagnie: its cells, their widths, their lines, the height of its row
+    for name, item in accounts:
+        cells = [(label, value) for label, value in (("COMPAGNIE", name if len(accounts) > 1 else ""), ("BÉNÉFICIAIRE", item.get("beneficiaire") or ""),
+                                                     ("BANQUE", item.get("banque") or ""), ("RIB", rib_display(item["rib"]))) if value]
+        # each box: its label small above, its value in bold, whole (on more lines when long); the boxes share the width,
+        # the RIB's box the widest, the compagnie's the narrowest, and take the height of the longest value
+        weights = [1.35 if label == "RIB" else 0.8 if label == "COMPAGNIE" else 1 for label, _ in cells]
+        widths = [(inner - gap * (len(cells) - 1)) * weight / sum(weights) for weight in weights]
+        texts = [_wrap(value, cell - 12, 9, True) for (label, value), cell in zip(cells, widths)]
+        boxes.append((cells, widths, texts, 15 + 11 * max(len(lines) for lines in texts)))
+    rows_height = sum(box for *_, box in boxes) + 6 * (len(boxes) - 1)
+    height = 12 + step * len(lead) + rows_height + 11 + step * len(request) + 2 + step * len(thanks) + 2
     if y + height > PAGE_H - 30:
         pdf.new_page()
         y = 50
@@ -319,14 +322,16 @@ def memoire_pdf(client: dict[str, Any], rows: list[dict[str, Any]], account: dic
     for line in lead:
         pdf.text(left + 10, y, line, size, bold=True)
         y += step
-    x = left + 10
-    for (label, _), cell, lines in zip(cells, widths, texts):
-        pdf.box(x, y - 3, cell, box, fill=(1, 1, 1), stroke=0.5)
-        pdf.text(x + 6, y + 5, label, 6, bold=True, color=(0.36, 0.42, 0.45))
-        for index, line in enumerate(lines):
-            pdf.text(x + 6, y + 17 + index * 11, line, 9, bold=True)
-        x += cell + gap
-    y += box + 11
+    for number, (cells, widths, texts, box) in enumerate(boxes):
+        x = left + 10
+        for (label, _), cell, lines in zip(cells, widths, texts):
+            pdf.box(x, y - 3, cell, box, fill=(1, 1, 1), stroke=0.5)
+            pdf.text(x + 6, y + 5, label, 6, bold=True, color=(0.36, 0.42, 0.45))
+            for index, line in enumerate(lines):
+                pdf.text(x + 6, y + 17 + index * 11, line, 9, bold=True)
+            x += cell + gap
+        y += box + (6 if number < len(boxes) - 1 else 0)
+    y += 11
     for line in request:
         pdf.text(left + 10, y, line, size, bold=True)
         y += step
@@ -403,7 +408,7 @@ def memoire_download(
     code = code_client.strip()
     client = _client_of_user(db, code, user)
     rows = _rows(db, code, piece, date_debut, date_fin, code_compagnie, tc)
-    return Response(memoire_pdf(client, rows, company_rib(db, rows)), media_type="application/pdf",
+    return Response(memoire_pdf(client, rows, company_ribs(db, rows)), media_type="application/pdf",
                     headers={"Content-Disposition": f'attachment; filename="{_file_name(code)}"'})
 
 
@@ -509,7 +514,7 @@ def send_memoire(code_client: str, payload: Envoi, user: dict[str, Any] = Depend
     rows = _rows(db, code, payload.piece, payload.date_debut, payload.date_fin, payload.code_compagnie, payload.tc)
     if not rows:
         raise HTTPException(status_code=422, detail="Aucune quittance impayée : il n’y a pas de mémoire de règlement à envoyer.")
-    pdf, name = memoire_pdf(client, rows, company_rib(db, rows)), _file_name(code)
+    pdf, name = memoire_pdf(client, rows, company_ribs(db, rows)), _file_name(code)
     to = payload.destinataire.strip()
     if payload.canal == "email":
         if not EMAIL_RE.match(to):
