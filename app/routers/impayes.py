@@ -15,8 +15,14 @@ from app.database import get_db
 router = APIRouter(prefix="/api/impayes-agence", tags=["Etat des impayés"], dependencies=[Depends(require_current_user)])
 
 
-# The client's first address is the one shown, unless it holds no letter (".", "0", empty) while its second one does.
-FIRST_ADDRESS = "(TRIM(COALESCE(c.adresse, '')) ~ '[[:alpha:]]' OR TRIM(COALESCE(c.adresse_b, '')) !~ '[[:alpha:]]')"
+# The address of the mémoire (adresse, ville, code postal): the client's « Adresse de correspondance » — the Bureau one
+# (adresse_b) when Bureau is chosen (Correspondant 'B') and filled; else its Domicile one, unless that one is only a
+# placeholder (".", "0", "S": less than 2 letters) while the Bureau one is filled.
+_REAL = "'[[:alpha:]].*[[:alpha:]]'"
+FIRST_ADDRESS = (
+    f"(NOT (UPPER(TRIM(COALESCE(c.\"Correspondant\", ''))) = 'B' AND TRIM(COALESCE(c.adresse_b, '')) ~ {_REAL}) "
+    f"AND (TRIM(COALESCE(c.adresse, '')) ~ {_REAL} OR TRIM(COALESCE(c.adresse_b, '')) !~ {_REAL}))"
+)
 
 def unpaid_table(db: Session) -> Table:
     try:

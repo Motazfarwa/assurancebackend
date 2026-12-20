@@ -138,9 +138,12 @@ def _client(db: Session, code: str) -> dict[str, Any]:
     if row is None:
         raise HTTPException(status_code=404, detail=f"Client {code} introuvable.")
     client = dict(row)
-    # its first address holds only a placeholder (".", "0") while the second one (adresse_b) is filled: the second one
-    letters = re.compile(r"[^\W\d_]")
-    if not letters.search(str(client.get("adresse") or "")) and letters.search(str(client.get("adresse_b") or "")):
+    # the address of the mémoire, as FIRST_ADDRESS of impayes.py: the Bureau one when it is the « Adresse de
+    # correspondance » (Correspondant 'B') and filled, or when the Domicile one is only a placeholder (".", "0", "S")
+    real = re.compile(r"[^\W\d_].*[^\W\d_]")
+    bureau = bool(real.search(str(client.get("adresse_b") or "").strip()))
+    domicile = bool(real.search(str(client.get("adresse") or "").strip()))
+    if bureau and (str(client.get("Correspondant") or "").strip().upper() == "B" or not domicile):
         client.update(adresse=client.get("adresse_b"), ville=client.get("ville_b"), cp=client.get("cp_b"))
     return client
 
