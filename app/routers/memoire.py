@@ -203,13 +203,18 @@ def company_rib(db: Session, rows: list[dict[str, Any]]) -> dict[str, str]:
 
 
 def company_ribs(db: Session, rows: list[dict[str, Any]]) -> list[tuple[str, dict[str, str]]]:
-    """The account of each compagnie of the mémoire (company_rib), in the order of its tables: (compagnie, account), the
-    compagnies without an account in Gestion des banques left out (no RIB made up)."""
+    """The one account printed on the mémoire: that of the compagnie with the highest Total compagnie (sum of its soldes;
+    a tie: the first in the order of its tables), as [(compagnie, account)]. That compagnie without an account in Gestion
+    des banques: the next highest one with an account (no RIB made up); none: []."""
     companies: dict[str, list[dict[str, Any]]] = {}
     for row in rows:
         companies.setdefault(row.get("nom_compagnie") or "Sans compagnie", []).append(row)
-    found = [(name, company_rib(db, items)) for name, items in companies.items()]
-    return [(name, account) for name, account in found if account.get("rib")]
+    ranked = sorted(companies.items(), key=lambda item: -round(sum(float(r.get("solde") or 0) for r in item[1]), 3))
+    for name, items in ranked:  # sorted is stable: a tie keeps the order of the tables
+        account = company_rib(db, items)
+        if account.get("rib"):
+            return [(name, account)]
+    return []
 
 
 def memoire_pdf(client: dict[str, Any], rows: list[dict[str, Any]],
