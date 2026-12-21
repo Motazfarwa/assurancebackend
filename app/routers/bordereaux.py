@@ -66,56 +66,36 @@ _tables_ready = False
 
 TOLERANCE = 0.005
 
-def _echeance_month(policy: Any) -> int | None:
-    """The month of the police's échéance ("dd/mm"), None when it cannot be read (IsNumeric of the old procedure)."""
-    month = str(policy["echeance"] or "")[3:5].strip()
-    return int(month) if month.isdigit() else None
+# The month (1-12) a policy falls due in the period's month :m, or NULL: the month of its échéance "dd/mm", or for a policy
+# paid by months (Unite M, durée 1 to 11) :m itself when :m comes every durée months from that month (as the Etat du terme).
+DUE_MONTH_SQL = (
+    "CASE WHEN UPPER(TRIM(p.\"Unite\")) = 'M' AND p.duree BETWEEN 1 AND 11 "
+    "AND MOD(:m - CAST(SUBSTRING(TRIM(p.echeance) FROM '^[0-9]{1,2}[/-]([0-9]{1,2})') AS integer) + 12, p.duree) = 0 THEN :m "
+    "ELSE CAST(SUBSTRING(TRIM(p.echeance) FROM '^[0-9]{1,2}[/-]([0-9]{1,2})') AS integer) END"
+)
 
 
-def _due_by_months(month: int, duree: int, wanted: int) -> bool:
-    """Unite M, as the loop of PS_Imp_Confrontation: from the échéance's month every durée months up to 24, a month
-    counting once past 12 (all of them for the durées 1, 2, 3, 4, 6 and 12)."""
-    return any(value - 12 == wanted for value in range(month, 25, duree) if value > 12)
-
-
-def _terme_line_reasons(policy: Any, month: int, divers: bool, receipt_exists: bool) -> list[str]:
-    """The observations of the old program on a line of a terme bordereau whose police exists (PS_Imp_Confrontation)."""
-    reasons = []
-    if divers:
-        reasons.append("Police ne concerne pas le code")
-    if receipt_exists:
-        reasons.append("Quittance terme existe déjà")
-    if policy["etat"] == "RE":
-        return [*reasons, "Police résiliée"]
-    if policy["etat"] == "SS":
-        return [*reasons, "Police suspendue"]
-    unit, due, duree = (policy["unite"] or "").strip().upper(), _echeance_month(policy), int(policy["duree"] or 0)
-    if unit == "A" and due is not None and due != month:
-        reasons.append("Échéance police erronée")
-    elif unit == "M":
-        if due is None:
-            reasons.append("Vérifier échéance police")
-        elif duree <= 0:  # the old loop never ends on it
-            reasons.append("Vérifier durée police")
-        elif not _due_by_months(due, duree, month):
-            reasons.append("Échéance police erronée")
-    return reasons
-
-
-def _awaited_observation(policy: Any, month: int, year: int) -> str | None:
-    """What the old program says of an active police without expiration date that the terme bordereau does not hold
-    (PS_Imp_Confrontation); None: no terme awaited for the period. An annual police that took effect in the period's year
-    is not awaited (its first quittance is a comptant)."""
-    unit, due, duree = (policy["unite"] or "").strip().upper(), _echeance_month(policy), int(policy["duree"] or 0)
-    if due is None:
-        return "Vérifier échéance police"
-    if unit == "M":
-        if duree <= 0:
-            return "Vérifier durée police"
-        return "Terme non parvenu" if _due_by_months(due, duree, month) else None
-    if unit == "A" and due == month and policy["effet"] is not None and policy["effet"].year != year:
-        return "Terme non parvenu"
-    return None
+def _same_echeance(theirs: date, policy: Any) -> bool:
+    """The bordereau's échéance is the policy's: the same day and month, or the day after (the police keeps the last day
+    covered, 25/06, the quittance and the company the first day of the next terme, 26/06). For a policy paid by months
+    (Unite M, durée 1 to 11: mensuelle, trimestrielle, semestrielle) the same every durée months from it (25/06 by 6
+    months: 26/12 too)."""
+    match = re.match(r"^\s*(\d{1,2})[/-](\d{1,2})", str(policy["echeance"] or ""))
+    if not match:
+        return True
+    day, month = int(match.group(1)), int(match.group(2))
+    duree = int(policy["duree"] or 0)
+    step = duree if (policy["unite"] or "").strip().upper() == "M" and 1 <= duree <= 11 else 12
+    for shift in range(0, 12, step):
+        due_month = (month - 1 + shift) % 12 + 1
+        try:
+            due = date(theirs.year, due_month, day)
+        except ValueError:  # 31 in a month of 30 days, 29/02: its last day
+            due = date(theirs.year, due_month, 28 if due_month == 2 else 30)
+        # the day itself, the day after (GAT: 25/06 -> 26/06) or the day before (LLOYD: 28/12 -> 27/12)
+        if any((theirs.month, theirs.day) == ((due + timedelta(days=d)).month, (due + timedelta(days=d)).day) for d in (-1, 0, 1)):
+            return True
+    return False
 
 
 LINE_COLUMNS = "id_ligne, ligne, num_police, code_client, nom_client, echeance, num_quittance, prime_net, commission, prime_total"
@@ -434,16 +414,17 @@ def confrontation(
 
     # What the agency expects for the period: policies falling due (terme) or receipts issued in the month (comptant).
     if tc == "T":
-        # As the old program: the active policies of the compagnie without an expiration date
-        active = db.execute(
+        expected = db.execute(
             text(
                 policy_select
-                + "WHERE p.code_compagnie = :c AND UPPER(TRIM(p.etat)) NOT IN ('RE', 'SS') AND p.expiration IS NULL "
-                "AND TRIM(p.echeance) <> '' ORDER BY TRIM(p.num_int)"
+                # As the Etat du terme: the month of the échéance ("dd/mm"), or for a policy paid by months (Unite M,
+                # durée 3 or 6) every durée months from it (01/09 by 3 months: September, December, March, June).
+                + "WHERE p.code_compagnie = :c AND UPPER(TRIM(p.etat)) IN ('AN', 'RV') AND (" + DUE_MONTH_SQL + ") = :m "
+                "AND p.effet < :next_first AND (p.expiration IS NULL OR p.expiration >= :first_day) "
+                "ORDER BY TRIM(p.num_int)"
             ),
-            {"c": code_compagnie},
+            {"c": code_compagnie, "m": month, "next_first": next_first, "first_day": first_day},
         ).mappings().all()
-        expected = [{**row, "observation": observation} for row in active if (observation := _awaited_observation(row, month, year))]
     else:
         expected = db.execute(
             text(
@@ -454,6 +435,7 @@ def confrontation(
             {"c": code_compagnie, "next_first": next_first, "first_day": first_day},
         ).mappings().all()
     # Everything is matched on the internal number (num_int), which is what the insurers' files carry.
+    expected_numbers = {row["num_int"] for row in expected}
 
     # The policies named by the bordereau (whatever their company), in chunks to keep the IN list small.
     numbers = sorted({_clean_number(line["num_police"]) for line in lines})
@@ -486,20 +468,6 @@ def confrontation(
         for row in db.execute(statement, {"ids": chunk, "first_day": first_day, "next_first": next_first, "tc": tc, "periode": periode}).mappings().all():
             receipts_by_policy.setdefault(row["num_int"], row)
 
-    # terme: the quittances T the policies already have with an échéance in the period's month
-    terme_receipts: dict[str, set[str]] = {}
-    divers = ""
-    if tc == "T":
-        divers = str(db.execute(text('SELECT TRIM("Code_Client_Divers") FROM dbo."TParametre" LIMIT 1')).scalar() or "")
-        for start in range(0, len(internal_ids), 1000):
-            statement = text(
-                'SELECT TRIM(num_int) AS num_int, TRIM(num_quittance) AS num_quittance FROM dbo."TQuittance" '
-                "WHERE TRIM(num_int) IN :ids AND echeance >= :first_day AND echeance < :next_first AND TRIM(tc) = 'T'"
-            ).bindparams(bindparam("ids", expanding=True))
-            for row in db.execute(statement, {"ids": internal_ids[start:start + 1000], "first_day": first_day, "next_first": next_first}).mappings().all():
-                terme_receipts.setdefault(row["num_int"], set()).add(_clean_number(row["num_quittance"]))
-    fused = header["fusionne"] == "O"
-
     branch_names = {
         str(row["code_branche"]).strip(): row["nom_branche"]
         for row in db.execute(
@@ -519,22 +487,21 @@ def confrontation(
         status = "ok"
         if policy is None:
             status = "inconnue"
-            reasons.append("Police ne concerne pas le code" if tc == "T" else "Police inconnue chez nous")
-        elif tc == "T":
-            # The rules of the old program, and no other. Once fused, the quittance the line itself gave is not an anomaly:
-            # the état stays the one seen before the fusion.
-            existing = terme_receipts.get(policy["num_int"], set())
-            if fused and line["num_quittance"]:
-                existing = existing - {_clean_number(line["num_quittance"])}
-            reasons = _terme_line_reasons(policy, month, bool(divers) and str(line["code_client"] or "").strip() == divers, bool(existing))
+            reasons.append("Police inconnue chez nous")
         else:
             if policy["code_compagnie"] != code_compagnie:
                 status = "ecart"
                 reasons.append("Police d'une autre compagnie chez nous")
             if line["code_client"] and str(line["code_client"]).strip() != (policy["code_client"] or ""):
                 reasons.append(f"Code client différent (chez nous : {policy['code_client']})")
+            if tc == "T" and line["echeance"] and policy["echeance"]:
+                # A policy paid by months: its échéance comes back every durée months (01/09 by 3 months: 01/12 too).
+                if not _same_echeance(line["echeance"], policy):
+                    reasons.append(f"Échéance différente (chez nous : {policy['echeance']})")
             if policy["etat"] not in ("AN", "RV"):
                 reasons.append(f"Police {policy['etat'] or 'sans état'} chez nous")
+            if tc == "T" and policy["num_int"] not in expected_numbers and policy["etat"] in ("AN", "RV"):
+                reasons.append("Hors terme pour cette période chez nous")
             receipt = receipts_by_number.get(_clean_number(line["num_quittance"])) if line["num_quittance"] else None
             receipt = receipt or receipts_by_policy.get(str(policy["num_int"]).strip())
             if receipt:
@@ -550,7 +517,7 @@ def confrontation(
                 ):
                     if differs(theirs, ours):
                         reasons.append(f"{label} différente (bordereau {float(theirs):.3f} / chez nous {float(ours):.3f})")
-        if tc == "C" and number in seen:
+        if number in seen:
             reasons.append("Police en double dans le bordereau")
         seen.add(number)
         if reasons and status == "ok":
@@ -566,7 +533,7 @@ def confrontation(
         }))
 
     received = set(numbers) | {row["num_int"] for row in found.values()}
-    not_received = [_plain({"observation": "Terme non parvenu", **row}) for row in expected if row["num_int"] not in received]
+    not_received = [_plain({**row, "observation": "Terme non parvenu"}) for row in expected if row["num_int"] not in received]
 
     # Totals per branch code: bordereau side and what the agency expected.
     branches: dict[str, dict[str, Any]] = {}
