@@ -16,7 +16,6 @@ from app.auth import require_admin
 
 router = APIRouter(prefix="/api/admin/whatsapp", tags=["WhatsApp (robot)"], dependencies=[Depends(require_admin)])
 
-QR_LIFETIME = 20  # seconds a QR code can be scanned before WhatsApp shows the next one
 
 
 def _robot(agence: str = Query(default=DEFAULT_AGENCE)) -> whatsapp_robot.Robot:
@@ -37,7 +36,7 @@ def _view(robot: whatsapp_robot.Robot) -> dict[str, Any]:
     state["qr_image"] = image
     shown = state.pop("qr_le", None)
     # WhatsApp stops renewing the QR code after about a minute: a new one is then asked for ("Nouveau QR code").
-    state["qr_expire"] = bool(image and shown and time.time() - shown > QR_LIFETIME * 3)
+    state["qr_expire"] = bool(image and shown and time.time() - shown > whatsapp_robot.QR_EXPIRES_AFTER)
     return state
 
 

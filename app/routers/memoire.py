@@ -66,9 +66,9 @@ def _term(row: dict[str, Any]) -> str:
 
 
 def _rows(db: Session, code: str, piece: str, date_debut: date | None, date_fin: date | None, code_compagnie: int | None,
-          tc: str | None = None) -> list[dict[str, Any]]:
+          tc: str | None = None, automobile: str | None = None) -> list[dict[str, Any]]:
     body = unpaid_statement(code_client=code, nom_client="", piece=piece, date_debut=date_debut, date_fin=date_fin, type_client="",
-                            code_compagnie=code_compagnie, mise_en_demeure=False, limit=5000, tc=tc or "", debitee="",
+                            code_compagnie=code_compagnie, mise_en_demeure=False, limit=5000, tc=tc or "", debitee="", automobile=automobile or "",
                             user={}, db=db)  # the client's agency is checked by _client_of_user before
     # every compagnie of the client: the mémoire holds all its unpaid quittances (its total is the état's)
     return body["items"]
@@ -407,12 +407,13 @@ def memoire_download(
     date_fin: date | None = None,
     code_compagnie: int | None = None,
     tc: str = Query(default="", pattern="^(|C|T)$"),
+    automobile: str = Query(default="", pattern="^(|O|N)$"),
     user: dict[str, Any] = Depends(require_current_user),
     db: Session = Depends(get_db),
 ) -> Response:
     code = code_client.strip()
     client = _client_of_user(db, code, user)
-    rows = _rows(db, code, piece, date_debut, date_fin, code_compagnie, tc)
+    rows = _rows(db, code, piece, date_debut, date_fin, code_compagnie, tc, automobile)
     return Response(memoire_pdf(client, rows, company_ribs(db, rows)), media_type="application/pdf",
                     headers={"Content-Disposition": f'attachment; filename="{_file_name(code)}"'})
 
@@ -427,6 +428,7 @@ class Envoi(BaseModel):
     date_fin: date | None = None
     code_compagnie: int | None = None
     tc: str | None = Field(default=None, pattern="^(|C|T)$")  # comptant / terme / both
+    automobile: str | None = Field(default=None, pattern="^(|O|N)$")  # automobile / non automobile / both
 
     # The criteria of the statement come as they are on screen: an empty one ("") is no criterion.
     @field_validator("date_debut", "date_fin", "code_compagnie", mode="before")
@@ -516,7 +518,7 @@ def send_memoire(code_client: str, payload: Envoi, user: dict[str, Any] = Depend
     code = code_client.strip()
     agence = clients_restricted_to(db, user) or agence_of_user(db, user)
     client = _client_of_user(db, code, user)
-    rows = _rows(db, code, payload.piece, payload.date_debut, payload.date_fin, payload.code_compagnie, payload.tc)
+    rows = _rows(db, code, payload.piece, payload.date_debut, payload.date_fin, payload.code_compagnie, payload.tc, payload.automobile)
     if not rows:
         raise HTTPException(status_code=422, detail="Aucune quittance impayée : il n’y a pas de mémoire de règlement à envoyer.")
     pdf, name = memoire_pdf(client, rows, company_ribs(db, rows)), _file_name(code)

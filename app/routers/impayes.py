@@ -264,6 +264,16 @@ ECHEANCE_SQL = (
 ) if ECHEANCE_REPORTEE else "q.echeance"
 
 
+# An automobile policy: its branch's Nature Tarif is « A » (Tables des branches: motos, 2 roues, engins, camionnettes
+# too; « U » individuelle accident auto is not); a branch without Nature Tarif counts by its name (LLOYD « 02 AUTO »);
+# a policy whose branch is not found counts when it has a registration plate. Used by the « Automobile » filter and the
+# mise en demeure groups.
+AUTOMOBILE_SQL = (
+    "(CASE WHEN COALESCE(TRIM(b.\"Nature_Tarif\"), '') <> '' THEN UPPER(TRIM(b.\"Nature_Tarif\")) = 'A' "
+    "WHEN b.nom_branche IS NOT NULL THEN b.nom_branche ILIKE '%AUTO%' ELSE p.num_imat IS NOT NULL END)"
+)
+
+
 @router.get("/etat")
 def unpaid_statement(
     code_client: str = Query(default="", max_length=8),
@@ -280,6 +290,8 @@ def unpaid_statement(
     # "O" débitées (the quittance has its période: a terme, or a comptant validated in Réception comptant), "N" non
     # débitées (a comptant still sans période), "" both
     debitee: str = Query(default="", pattern="^(|O|N)$"),
+    # "O" automobile policies only, "N" the others, "" both (the same rule as the row's `automobile`)
+    automobile: str = Query(default="", pattern="^(|O|N)$"),
     user: dict[str, Any] = Depends(require_current_user),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
@@ -288,7 +300,7 @@ def unpaid_statement(
     (cheques / traites) en instance on a quittance are its RPiece rows whose TPiece is not settled yet (regle <> 'O').
     Both statements list the same quittances: `piece=sans` with their solde_quittance, `piece=avec` with
     solde_quittance less the pièces en instance. `date_debut` / `date_fin` bound the échéance; each row tells whether its
-    policy is automobile, for the mise en demeure groups: its branch name holds "AUTO". Many policies carry no branch
+    policy is automobile (AUTOMOBILE_SQL), for the mise en demeure groups and the « Automobile » filter. Many policies carry no branch
     code, or one their company does not list (LLOYD "200" for its "20", GAT "122" for its "012"); their branch is then
     read from the policy number, which starts with it (GAT 011… AUTO PARTICULIER, LLOYD 20… AUTO), and failing that a
     policy with a registration plate is automobile."""
@@ -351,7 +363,7 @@ def unpaid_statement(
                CASE WHEN :piece = 'avec' THEN q.solde_quittance - COALESCE(i.montant, 0) ELSE q.solde_quittance END AS solde,
                COALESCE(NULLIF(TRIM(p.risque), ''), '') AS risque, TRIM(q.observation) AS observation,
                COALESCE(p.code_compagnie, q.cie_bordereau) AS code_compagnie, TRIM(k.nom_compagnie) AS nom_compagnie, TRIM(b.nom_branche) AS nom_branche,
-               COALESCE(b.nom_branche ILIKE '%AUTO%', FALSE) OR (b.nom_branche IS NULL AND p.num_imat IS NOT NULL) AS automobile,
+               COALESCE({AUTOMOBILE_SQL}, FALSE) AS automobile,
                -- the branch's Nature Tarif (Tables des branches): « A » Automobile; its policies show their immatriculation.
                -- A policy whose branch is not found (none in the Tables des branches) but which has an immatriculation is
                -- an automobile one too.
@@ -374,6 +386,7 @@ def unpaid_statement(
         ) b ON TRUE
         WHERE (:nom = '' OR c.nom_client ILIKE :nom_like)
           AND (:type_client = '' OR TRIM(c."Type_Client") = :type_client)
+          AND (:automobile = '' OR COALESCE({AUTOMOBILE_SQL}, FALSE) = (:automobile = 'O'))
           AND (CAST(:compagnie AS integer) IS NULL OR COALESCE(p.code_compagnie, q.cie_bordereau) = CAST(:compagnie AS integer))
           -- a user of one agency: only its clients (rattachés to it, else by their ville)
           AND (CAST(:agence AS text) IS NULL OR {agence_sql} = CAST(:agence AS text))
@@ -383,7 +396,7 @@ def unpaid_statement(
     """
     params = {
         "piece": piece, "code": code_client.strip(), "nom": nom_client.strip(), "nom_like": _name_pattern(nom_client),
-        "type_client": type_client, "compagnie": code_compagnie, "mise": mise_en_demeure, "limit": limit, "tc": tc, "debitee": debitee,
+        "type_client": type_client, "compagnie": code_compagnie, "mise": mise_en_demeure, "limit": limit, "tc": tc, "debitee": debitee, "automobile": automobile,
         "agence": clients_restricted_to(db, user), "ville_hammamet": HAMMAMET_VILLE_SQL,
         "debut": datetime.combine(date_debut, time.min) if date_debut else None,
         "fin": datetime.combine(date_fin + timedelta(days=1), time.min) if date_fin else None,

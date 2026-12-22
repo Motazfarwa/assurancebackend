@@ -27,6 +27,7 @@ from app.config import settings
 logger = logging.getLogger("app.whatsapp_robot")
 
 DEVICE_NAME = "agence-memoire"
+QR_EXPIRES_AFTER = 60  # seconds: WhatsApp stops renewing the QR code after about a minute without a scan
 STUCK_AFTER = 45  # seconds without QR code nor connection: the start is stuck (a saved session WhatsApp no longer answers)
 LINKS_DDL = """
 CREATE TABLE IF NOT EXISTS dbo."TWhatsappRobot" (
@@ -340,7 +341,8 @@ class Robot:
         session of the agency that did not connect is dropped and a new link starts (a new number can be linked)."""
         with self.lock:
             running = bool(self.thread and self.thread.is_alive())
-            if running and self.state["statut"] in ("connecte", "qr"):
+            fresh_qr = self.state["statut"] == "qr" and time.time() - (self.state["qr_le"] or 0) <= QR_EXPIRES_AFTER
+            if running and (self.state["statut"] == "connecte" or fresh_qr):
                 return self.status()
         self.reset()
         self.wait(("qr", "connecte"), 15)  # the QR code comes a few seconds after the start: shown with the answer
