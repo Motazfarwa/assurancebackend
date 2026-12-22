@@ -1,4 +1,4 @@
-"""Module « Vérification des comptes compagnies » (administrator): is there a trou in the caisse of a company?
+"""Module « Vérification des comptes compagnies » (module 599, for the users given it in Access users): is there a trou in the caisse of a company?
 
 For each technique bank account of a company (TBanque, Type_Dep 'T'), on the date of the verification:
 
@@ -29,7 +29,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from app.auth import require_admin
+from app.routers.access import require_module
 from app.database import get_db
 from app.routers.journaux import EXCLUDED_COMPANIES
 
@@ -232,7 +232,7 @@ def _saved(db: Session, fin: date) -> dict[str, Any] | None:
 def get_verification(
     date_fin: date = Query(...),
     date_debut: date | None = Query(default=None, description="Empty: the start date of the verification saved for date_fin"),
-    _: dict[str, Any] = Depends(require_admin),
+    _: dict[str, Any] = Depends(require_module("599")),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     """The verification on date_fin: for each company and account, the primes not remises, the claims not on a feuille,
@@ -263,7 +263,7 @@ class VerificationIn(BaseModel):
 
 
 @router.put("")
-def save_verification(payload: VerificationIn, user: dict[str, Any] = Depends(require_admin), db: Session = Depends(get_db)) -> dict[str, Any]:
+def save_verification(payload: VerificationIn, user: dict[str, Any] = Depends(require_module("599")), db: Session = Depends(get_db)) -> dict[str, Any]:
     if payload.date_debut > payload.date_fin:
         raise HTTPException(status_code=422, detail="La date de départ est après la date de vérification.")
     releves = {key.strip()[:15]: round(value, 3) for key, value in payload.releves.items() if value is not None and key.strip()}

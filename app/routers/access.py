@@ -43,6 +43,20 @@ def _split(value: str | None) -> list[str]:
     return [item for item in (value or "").split(",") if item]
 
 
+def require_module(module_id: str):
+    """A dependency: the user may use the module (as the workspace shows it): the administrator, a user given it in
+    Access users, or a user without restriction (no row: every module)."""
+    def check(user: dict[str, Any] = Depends(require_current_user), db: Session = Depends(get_db)) -> dict[str, Any]:
+        if is_admin(user):
+            return user
+        _ensure(db)
+        row = db.execute(text('SELECT "Modules" FROM dbo."TUserModules" WHERE "Nom_Utilisateur" = :u'), {"u": user["sub"]}).first()
+        if row is not None and module_id not in _split(row[0]):
+            raise HTTPException(status_code=403, detail=f"Le module {module_id} ne vous est pas attribué (Access users).")
+        return user
+    return check
+
+
 class AccessIn(BaseModel):
     # None: every module (the restriction is removed); a list: only those modules.
     modules: list[str] | None = Field(default=None, max_length=200)

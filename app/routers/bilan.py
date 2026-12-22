@@ -1,4 +1,4 @@
-"""Module « Bilan annuel » (administrator): the yearly états financiers and impôt sur le revenu of the agent, as the
+"""Module « Bilan annuel » (module 410, for the users given it in Access users): the yearly états financiers and impôt sur le revenu of the agent, as the
 accountant's workbook (BILAN 2024: compte d'exploitation, résultat de l'exercice, tableau récap des certificats RS,
 tableau des amortissements, récap des déclarations fiscales).
 
@@ -24,7 +24,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from app.auth import require_admin
+from app.routers.access import require_module
 from app.database import get_db
 
 router = APIRouter(prefix="/api/bilan", tags=["Bilan annuel"])
@@ -94,7 +94,7 @@ def _saved(db: Session, annee: int) -> dict[str, Any] | None:
 
 
 @router.get("")
-def get_bilan(annee: int = Query(..., ge=2000, le=2100), _: dict[str, Any] = Depends(require_admin), db: Session = Depends(get_db)) -> dict[str, Any]:
+def get_bilan(annee: int = Query(..., ge=2000, le=2100), _: dict[str, Any] = Depends(require_module("410")), db: Session = Depends(get_db)) -> dict[str, Any]:
     """The year's figures from the app and those of the year before, the inputs saved for both years (null: not saved),
     and the déclarant of the latest monthly déclaration (module 405), to start a year not saved yet."""
     try:
@@ -149,7 +149,7 @@ class BilanIn(BaseModel):
 
 
 @router.put("")
-def save_bilan(payload: BilanIn, user: dict[str, Any] = Depends(require_admin), db: Session = Depends(get_db)) -> dict[str, Any]:
+def save_bilan(payload: BilanIn, user: dict[str, Any] = Depends(require_module("410")), db: Session = Depends(get_db)) -> dict[str, Any]:
     data = payload.model_dump(exclude={"annee"})
     for key in ("declarant", "matricule_fiscal", "adresse", "report_reference"):
         data[key] = data[key].strip()
