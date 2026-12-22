@@ -27,6 +27,7 @@ from app.config import settings
 logger = logging.getLogger("app.whatsapp_robot")
 
 DEVICE_NAME = "agence-memoire"
+STUCK_AFTER = 45  # seconds without QR code nor connection: the start is stuck (a saved session WhatsApp no longer answers)
 LINKS_DDL = """
 CREATE TABLE IF NOT EXISTS dbo."TWhatsappRobot" (
     agence varchar(20) PRIMARY KEY, numero varchar(20) NOT NULL, update_date timestamp NOT NULL DEFAULT now()
@@ -125,6 +126,24 @@ def has_session(agence: str = DEFAULT_AGENCE) -> bool:
     return _legacy_number(known) is not None
 
 
+def _forget_session(number: str) -> None:
+    """Drops a number's saved session from the store, as whatsmeow does when a device is deleted (its keys go with it,
+    ON DELETE CASCADE). The number must be linked again by QR code."""
+    engine = _engine()
+    if not number or engine is None or not session_store().startswith("postgres"):
+        return
+    try:
+        with engine.begin() as connection:
+            if connection.execute(text("SELECT to_regclass('public.whatsmeow_device')")).scalar() is None:
+                return
+            jids = [row[0] for row in connection.execute(text("SELECT jid FROM public.whatsmeow_device")) if _digits(row[0]) == number]
+            for jid in jids:
+                connection.execute(text("DELETE FROM public.whatsmeow_device WHERE jid = :j"), {"j": jid})
+        logger.warning("WhatsApp robot: saved session of %s dropped (%d device)", number, len(jids))
+    except Exception as exc:  # noqa: BLE001 - the link is forgotten anyway
+        logger.warning("WhatsApp robot: session of %s not dropped: %s", number, exc)
+
+
 def _own_number(client: Any) -> str | None:
     try:
         return _digits(client.get_me().JID.User) or None
@@ -136,7 +155,7 @@ class Robot:
     def __init__(self, agence: str) -> None:
         self.agence = agence
         self.lock = threading.RLock()
-        self.state: dict[str, Any] = {"statut": "arrete", "qr": None, "qr_le": None, "code": None, "numero": None, "erreur": None}
+        self.state: dict[str, Any] = {"statut": "arrete", "qr": None, "qr_le": None, "code": None, "numero": None, "erreur": None, "depuis": None}
         self.client: Any = None
         self.thread: threading.Thread | None = None
 
@@ -148,6 +167,9 @@ class Robot:
         with self.lock:
             state = dict(self.state)
         state["actif"] = bool(self.thread and self.thread.is_alive())
+        # still starting long after « Connecter »: stuck (the panel offers to reset the link)
+        started = state.pop("depuis", None)
+        state["bloque"] = bool(state["statut"] in ("demarrage", "reconnexion") and started and time.time() - started > STUCK_AFTER)
         state["agence"] = self.agence
         state["agence_nom"] = AGENCES[self.agence]["nom"]
         state["numero_agence"] = AGENCES[self.agence]["whatsapp"]
@@ -231,7 +253,7 @@ class Robot:
             def on_disconnected(_client_: Any, _event: Any) -> None:
                 with self.lock:
                     if self.state["statut"] == "connecte":
-                        self.state["statut"] = "reconnexion"
+                        self.state.update(statut="reconnexion", depuis=time.time())
 
             client.qr(on_qr)
             client.event(ConnectedEv)(on_connected)
@@ -239,7 +261,7 @@ class Robot:
             client.event(LoggedOutEv)(on_logged_out)
             client.event(DisconnectedEv)(on_disconnected)
             self.client = client
-            self.set(statut="demarrage", qr=None, code=None, erreur=None)
+            self.set(statut="demarrage", qr=None, code=None, erreur=None, depuis=time.time())
             self.thread = threading.Thread(target=self._run, args=(client,), daemon=True, name=f"whatsapp-robot-{self.agence}")
             self.thread.start()
         return self.status()
@@ -281,6 +303,29 @@ class Robot:
         code = self.client.PairPhone(phone, True)
         self.set(code=code)
         return code
+
+    def reset(self) -> dict[str, Any]:
+        """Stuck start: the agency's saved session is dropped and a new link starts (a new QR code to scan). The other
+        agency's session is kept."""
+        known = links()
+        number = known.get(self.agence) or (_legacy_number(known) if self.agence == DEFAULT_AGENCE else None)
+        self.stop(timeout=5)
+        _save_link(self.agence, None)
+        if number and number not in {value for key, value in links().items() if key != self.agence}:
+            _forget_session(number)
+        logger.warning("WhatsApp robot %s: link reset (session of %s dropped)", self.agence, number or "-")
+        return self.start()
+
+    def connect_qr(self) -> dict[str, Any]:
+        """« Connecter » in Administration: a QR code to scan right away. A number connected stays; otherwise any saved
+        session of the agency that did not connect is dropped and a new link starts (a new number can be linked)."""
+        with self.lock:
+            running = bool(self.thread and self.thread.is_alive())
+            if running and self.state["statut"] in ("connecte", "qr"):
+                return self.status()
+        self.reset()
+        self.wait(("qr", "connecte"), 15)  # the QR code comes a few seconds after the start: shown with the answer
+        return self.status()
 
     def logout(self) -> None:
         client = self.client

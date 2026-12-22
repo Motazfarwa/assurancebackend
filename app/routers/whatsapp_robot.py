@@ -48,7 +48,8 @@ def robot_status(robot: whatsapp_robot.Robot = Depends(_robot)) -> dict[str, Any
 
 @router.post("/connecter")
 async def robot_connect(robot: whatsapp_robot.Robot = Depends(_robot)) -> dict[str, Any]:
-    await run_in_threadpool(robot.start)
+    """A QR code to scan right away (a number already connected stays connected)."""
+    await run_in_threadpool(robot.connect_qr)
     return _view(robot)
 
 
