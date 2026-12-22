@@ -46,6 +46,7 @@ from app.routers.journal_employe import router as journal_employe_router
 from app.routers.signature import router as signature_router
 from app.routers.operations_import import router as operations_import_router
 from app.routers.declaration_impot import router as declaration_impot_router
+from app.routers.bilan import router as bilan_router
 from app.audit import audit_middleware
 from app.repairs import run_repairs
 from app import whatsapp_robot
@@ -118,6 +119,7 @@ app.include_router(journal_employe_router)
 app.include_router(signature_router)
 app.include_router(operations_import_router)
 app.include_router(declaration_impot_router)
+app.include_router(bilan_router)
 
 
 @app.get("/health", tags=["Health"])
