@@ -219,6 +219,7 @@ class Robot:
                 return self.status()
             try:
                 from neonize.events import ConnectedEv, DisconnectedEv, LoggedOutEv, PairStatusEv
+                from neonize.events import ClientOutdatedEv, ConnectFailureEv, TemporaryBanEv
             except Exception as exc:  # noqa: BLE001 - library or system library (libmagic) missing on the server
                 self.set(statut="indisponible", erreur=f"La bibliothèque WhatsApp n’est pas installée sur le serveur : {exc}"[:300])
                 return self.status()
@@ -250,6 +251,21 @@ class Robot:
                 _save_link(self.agence, None)
                 logger.warning("WhatsApp robot %s: the number was unlinked", self.agence)
 
+            # WhatsApp refuses the connection: said to the administrator (before, the robot stayed on « Démarrage »)
+            def refused(message: str) -> None:
+                logger.warning("WhatsApp robot %s: %s", self.agence, message)
+                self.set(statut="erreur", erreur=message[:300], qr=None)
+
+            def on_outdated(_client_: Any, _event: Any) -> None:
+                refused("WhatsApp refuse cette version du robot (client obsolète) : mettez à jour la bibliothèque neonize sur le serveur.")
+
+            def on_failure(_client_: Any, event: Any) -> None:
+                detail = getattr(event, "Message", "") or ""
+                refused(f"WhatsApp a refusé la connexion (code {getattr(event, 'Reason', '?')}){' : ' + detail if detail else ''}.")
+
+            def on_banned(_client_: Any, event: Any) -> None:
+                refused(f"Ce numéro est temporairement bloqué par WhatsApp (motif {getattr(event, 'Code', '?')}) : réessayez plus tard.")
+
             def on_disconnected(_client_: Any, _event: Any) -> None:
                 with self.lock:
                     if self.state["statut"] == "connecte":
@@ -260,6 +276,9 @@ class Robot:
             client.event(PairStatusEv)(on_paired)
             client.event(LoggedOutEv)(on_logged_out)
             client.event(DisconnectedEv)(on_disconnected)
+            client.event(ClientOutdatedEv)(on_outdated)
+            client.event(ConnectFailureEv)(on_failure)
+            client.event(TemporaryBanEv)(on_banned)
             self.client = client
             self.set(statut="demarrage", qr=None, code=None, erreur=None, depuis=time.time())
             self.thread = threading.Thread(target=self._run, args=(client,), daemon=True, name=f"whatsapp-robot-{self.agence}")
