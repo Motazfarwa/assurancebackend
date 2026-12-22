@@ -140,6 +140,7 @@ class BilanIn(BaseModel):
     personnel: float | None = Field(default=None, ge=0)
     dotations: float | None = Field(default=None, ge=0)
     autres_charges: float | None = Field(default=None, ge=0)
+    revenus_placement: float = Field(default=0, ge=0)  # produits des placements (intérêts), typed
     autres_gains: float = Field(default=0, ge=0)
     autres_pertes: float = Field(default=0, ge=0)
     elements_extraordinaires: float = 0
