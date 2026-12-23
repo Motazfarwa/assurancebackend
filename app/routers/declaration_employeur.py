@@ -107,6 +107,7 @@ class Salarie(BaseModel):
     adresse: str = Field(default="", max_length=200)
     situation: str = Field(default="", max_length=50)  # situation familiale, enfants à charge, as typed
     emploi: str = Field(default="", max_length=60)
+    archive: bool = False  # no longer employed: kept in this year's déclaration, not taken into the next year
     mois: list[MoisSalaire] = Field(min_length=12, max_length=12)
 
 
