@@ -134,7 +134,7 @@ def _employee_commission_only(db: Session, user: dict[str, Any], table_name: str
 @router.put("/polices/{num_int}")
 def update_police(num_int: str, payload: PoliceUpdate, user: dict[str, Any] = Depends(require_current_user), db: Session = Depends(get_db)) -> dict[str, str]:
     values = payload.model_dump(exclude_unset=True)
-    _employee_commission_only(db, user, "TPolice", "num_int", num_int, values)
+    # every user of « Gestion des polices » may modify a police (user decision 23/12/2026); the quittances keep the rule below
     # « Terme » oui / non: kept in dbo."TPoliceTerme" (TPolice has no column for it)
     if "terme" in values:
         terme = values.pop("terme")
