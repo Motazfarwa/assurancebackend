@@ -1,8 +1,8 @@
 """Module « Déclaration employeur » (module 415, for the users given it in Access users): the agency's yearly déclaration
 de l'employeur, two annexes typed through the year:
 
-- Salaires: one line per employee (identifiant, nom, adresse, période) with, for each month, the salaire brut, the
-  salaire imposable, the retenue IRPP and the Contribution Sociale de Solidarité (the net servi is imposable − IRPP − CSS).
+- Salaires: one line per employee (identifiant, nom, adresse, période) with, for each month, the salaire brut, the CNSS
+  (brut × 9,66 % unless typed), the salaire imposable (brut − CNSS unless typed), the retenue IRPP and the Contribution Sociale de Solidarité (the net servi is imposable − IRPP − CSS).
 - Loyers: one line per bailleur (identifiant, nom, adresse, local, taux de retenue) with the loyer brut of each month
   (the retenue à la source is brut × taux, the net servi brut − retenue).
 
@@ -96,6 +96,7 @@ def get_declaration(annee: int = Query(..., ge=2000, le=2100), _: dict[str, Any]
 
 class MoisSalaire(BaseModel):
     brut: float = Field(default=0, ge=0)
+    cnss: float = Field(default=0, ge=0)  # part salariale (brut × 9,66 % unless typed)
     imposable: float = Field(default=0, ge=0)
     irpp: float = Field(default=0, ge=0)
     css: float = Field(default=0, ge=0)

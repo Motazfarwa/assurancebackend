@@ -364,12 +364,11 @@ def unpaid_statement(
                COALESCE(NULLIF(TRIM(p.risque), ''), '') AS risque, TRIM(q.observation) AS observation,
                COALESCE(p.code_compagnie, q.cie_bordereau) AS code_compagnie, TRIM(k.nom_compagnie) AS nom_compagnie, TRIM(b.nom_branche) AS nom_branche,
                COALESCE({AUTOMOBILE_SQL}, FALSE) AS automobile,
-               -- the branch's Nature Tarif (Tables des branches): « A » Automobile; its policies show their immatriculation.
-               -- A policy whose branch is not found (none in the Tables des branches) but which has an immatriculation is
-               -- an automobile one too.
-               COALESCE(UPPER(TRIM(b."Nature_Tarif")) = 'A', b."Nature_Tarif" IS NULL AND b.nom_branche IS NULL AND p.num_imat IS NOT NULL) AS nature_auto,
-               CASE WHEN UPPER(TRIM(b."Nature_Tarif")) = 'A' OR (b.nom_branche IS NULL AND b."Nature_Tarif" IS NULL)
-                    THEN NULLIF(TRIM(p.num_imat), '') END AS immatriculation
+               -- an automobile policy shows its immatriculation, by the rule of the « Automobile » filter: the branch's
+               -- Nature Tarif « A » when it is filled, else a branch named « … AUTO … » (LLOYD « 02 AUTO » has no Nature
+               -- Tarif), else (no branch found) a policy with an immatriculation.
+               COALESCE({AUTOMOBILE_SQL}, FALSE) AS nature_auto,
+               CASE WHEN COALESCE({AUTOMOBILE_SQL}, FALSE) THEN NULLIF(TRIM(p.num_imat), '') END AS immatriculation
         FROM q
         LEFT JOIN "{schema}"."TClient" c ON TRIM(c.code_client) = TRIM(q.code_client)
         LEFT JOIN instance i ON i.num_quittance = TRIM(q.num_quittance)
