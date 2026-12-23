@@ -324,6 +324,7 @@ def _ensure_validated(db: Session) -> None:
     global _validated_ready
     if not _validated_ready:
         db.execute(text(VALIDATED_DDL))
+        db.execute(text(HORS_CAISSE_DDL))
         for statement in CASH_VALIDATED_DDL:
             db.execute(text(statement))
         db.commit()
@@ -520,6 +521,15 @@ def post_receipts(payload: ComptabiliserQuittances, db: Session = Depends(get_db
 # Journal de dépense
 # ---------------------------------------------------------------------------------------------
 
+# The claim settlements paid by the compagnie (« Réglé par le siège », « Pris en charge », module Gestion des sinistres):
+# never comptabilisés, they are in neither the journal de dépense nor the feuille de caisse (app table).
+HORS_CAISSE_DDL = """
+CREATE TABLE IF NOT EXISTS dbo."TDepenseHorsCaisse" (
+    num_dep integer PRIMARY KEY, motif char(1) NOT NULL, utilisateur varchar(50), date_saisie timestamp
+)
+"""
+NOT_HORS_CAISSE = 'NOT EXISTS (SELECT 1 FROM dbo."TDepenseHorsCaisse" h WHERE h.num_dep = d.num_dep)'
+
 EXPENSES_SQL = """
 WITH d AS MATERIALIZED (
     SELECT d.*, TRIM(COALESCE(to_jsonb(t)->>'Nat_quit', to_jsonb(t)->>'nat_quit')) AS nature, TRIM(t.libelle) AS libelle FROM dbo."TDepense" d
@@ -529,6 +539,7 @@ WITH d AS MATERIALIZED (
       -- as the legacy (joined to its client): a dépense saved without a code client is not listed (orphan legacy lines,
       -- e.g. 10611, the duplicate of 10614 on the same chèque, and 9037)
       AND COALESCE(TRIM(d.code_client), '') <> ''
+      AND """ + NOT_HORS_CAISSE + """
       AND (CAST(:nature AS text) IS NULL OR TRIM(COALESCE(to_jsonb(t)->>'Nat_quit', to_jsonb(t)->>'nat_quit')) = CAST(:nature AS text))
       AND (
         -- To comptabiliser: Comptabiliser 'N' and no Date_Comptabiliser.
@@ -565,6 +576,7 @@ ORDER BY TRIM(k.nom_compagnie), TRIM(d.num_police), d.num_dep  -- as the legacy 
 
 def _expenses(db: Session, compagnie: int | None, day: date, done: bool, nature: str | None = None, ids: list[int] | None = None,
               done_from: date | None = None, pending_from: date | None = None) -> list[dict[str, Any]]:
+    db.execute(text(HORS_CAISSE_DDL))
     rows = db.execute(
         text(EXPENSES_SQL),
         {"compagnie": compagnie, "day": day, "next_day": day + timedelta(days=1), "done": done, "nature": nature, "ids": ids,
@@ -766,6 +778,7 @@ WITH pol AS (
     JOIN pol p ON p.num_police = TRIM(d.num_police)
     WHERE p.code_compagnie = :compagnie AND TRIM(d."Typ_dep") = 'T' AND TRIM(COALESCE(to_jsonb(t)->>'Nat_quit', to_jsonb(t)->>'nat_quit')) IN ('S', 'R')
       AND d."Comptabiliser" = 'O' AND d."Date_Comptabiliser" IS NOT NULL
+      AND """ + NOT_HORS_CAISSE + """
       AND (CAST(:debut AS date) IS NULL OR d."Date_Comptabiliser" >= CAST(:debut AS date))
       AND (CAST(:fin AS date) IS NULL OR d."Date_Comptabiliser" < CAST(:fin AS date) + 1)
 ), rebated AS (
@@ -801,25 +814,13 @@ def cash_sheet(
         # nested loops (minutes over all dates). Hash joins only, for this read-only transaction.
         db.execute(text("SET LOCAL enable_nestloop = off"))
         journals = [_plain(row) for row in db.execute(text(CASH_RECEIPTS_SQL), params).mappings().all()]
+        # only the dépenses comptabilisées (ticked in the journal de dépense or when paid): one left unticked is not counted
         expenses = [_plain(row) for row in db.execute(text(CASH_EXPENSES_SQL), params).mappings().all()]
-        if debut and fin and debut == fin and _is_period_end(debut):
-            _add_pending(db, compagnie, debut, journals, expenses)
     except SQLAlchemyError as exc:
         raise _fail(exc) from exc
     finally:
         db.rollback()  # ends the transaction, and with it the SET LOCAL
     return {"journaux": journals, "depenses": expenses}
-
-
-def _add_pending(db: Session, compagnie: int, day: date, journals: list[dict[str, Any]], expenses: list[dict[str, Any]]) -> None:
-    """Adds to the feuille of `day` the dépenses its journal still has to comptabiliser (see cash_sheet). The encaissements
-    are only those ticked in the journal d'encaissement (a tick comptabilises the quittance on the journal date, read by
-    CASH_RECEIPTS_SQL): its « Montant à déclarer ». A quittance paid but not ticked is not on the feuille."""
-    for line in _expenses(db, compagnie, day, False, None, pending_from=_pending_start(day)):
-        if not line["comptabilise"]:
-            expenses.append({"num_dep": line["num_dep"], "nature": line["nature"], "jour": day.isoformat(), "date_dep": line["date_dep"],
-                             "montant": float(line["montant"] or 0), "numero": line["numero"], "d_com": float(line["d_com"] or 0),
-                             "a_comptabiliser": True})
 
 
 # The "Détails" of the feuille de caisse of a company on a day: the solde and the montant à déclarer may be rounded by
@@ -1640,7 +1641,8 @@ def validate_cash_sheet(payload: ValiderFeuille, user: dict[str, Any] = Depends(
             _declare_receipt(db, line, jour, name)
         withdrawn: list[str] = []
         ids = sorted(set(payload.depenses)) if payload.depenses is not None else None
-        expenses = [] if ids == [] or not _is_period_end(jour) else [
+        # only the dépenses chosen in a journal (named explicitly): « Valider » never comptabilises one left unticked
+        expenses = [] if not ids or not _is_period_end(jour) else [
             line for line in _expenses(db, payload.compagnie, jour, False, None, ids, pending_from=_pending_start(jour)) if not line["comptabilise"]]
         if expenses:
             expense_ids = [line["num_dep"] for line in expenses]
@@ -1773,6 +1775,7 @@ kept AS MATERIALIZED (
       -- as the legacy (joined to its client): a dépense saved without a code client is not listed (orphan legacy lines,
       -- e.g. 10611, the duplicate of 10614 on the same chèque, and 9037)
       AND COALESCE(TRIM(d.code_client), '') <> ''
+      AND """ + NOT_HORS_CAISSE + """
       AND (CAST(:nature AS text) IS NULL OR TRIM(COALESCE(to_jsonb(t)->>'Nat_quit', to_jsonb(t)->>'nat_quit')) = CAST(:nature AS text))
       AND (CAST(:compagnie AS integer) IS NULL OR p.code_compagnie = CAST(:compagnie AS integer))
       AND UPPER(TRIM(k.nom_compagnie)) <> ALL(:excluded)
@@ -1969,7 +1972,6 @@ def validate_journal(payload: ValiderJournal, user: dict[str, Any] = Depends(req
     if not _is_period_end(jour) and not _declared_on(db, payload.type, jour):
         raise HTTPException(status_code=422, detail="Un journal est daté du 15 ou du dernier jour du mois.")
     name = str(user.get("sub", ""))[:50]
-    start = _pending_start(jour)
     kind = "E" if payload.type == "encaissement" else "D"
     withdrawn: list[str] = []
     try:
@@ -1981,8 +1983,9 @@ def validate_journal(payload: ValiderJournal, user: dict[str, Any] = Depends(req
             for line in to_declare:
                 _declare_receipt(db, line, jour, name)
         else:
-            lines = [line for line in _expenses(db, compagnie, jour, False, payload.nature or None, pending_from=start) if not line["comptabilise"]]
-            ids = [line["num_dep"] for line in lines]
+            # the dépenses are comptabilisées by their tick (or when paid): one left unticked stays to comptabiliser, it is
+            # not swept into the journal (and its feuille de caisse) by the validation
+            ids: list[int] = []
             if ids:
                 db.execute(text(
                     'UPDATE dbo."TDepense" SET "Comptabiliser" = \'O\', "Date_Comptabiliser" = :d '

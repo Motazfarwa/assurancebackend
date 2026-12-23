@@ -12,7 +12,7 @@ from typing import Any
 
 import anthropic
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
@@ -23,6 +23,7 @@ from app.database import get_db
 from app.text_fields import label_values
 from app.routers.assistant import FicheRequest, _gemini_generate, _ocr_space
 from app.routers.flotte import check_claim_vehicle, covered_vehicles
+from app.routers.journaux import HORS_CAISSE_DDL  # the settlements paid by the compagnie, left out of the feuille de caisse
 
 
 router = APIRouter(prefix="/api/sinistres", tags=["Sinistres"])
@@ -411,10 +412,16 @@ def get_sinistre(numero: str, db: Session = Depends(get_db)) -> dict[str, Any]:
 
 
 class ReglementIn(BaseModel):
-    """The settlement entered when "Réglé" is ticked: a dépense technique (TDepense 'T'), as the legacy claim payments."""
-    num_piece: str = Field(min_length=1, max_length=20)
+    """The settlement entered when "Réglé" is ticked: a dépense technique (TDepense 'T'), as the legacy claim payments.
+
+    « Réglé par le siège » / « Pris en charge »: the compagnie paid it, not the agency: the N° pièce and the compte banque
+    may be left empty, it is never comptabilisé (neither in the feuille de caisse nor in the journal de dépense, see
+    dbo."TDepenseHorsCaisse"); it stays a sinistre of the client (état des comptes client)."""
+    num_piece: str = Field(default="", max_length=20)
     date_reglement: date
-    code_banque: str = Field(min_length=1, max_length=15)
+    code_banque: str = Field(default="", max_length=15)
+    regle_siege: bool = False
+    pris_en_charge: bool = False
     # Mode de dépense (TDepense.mod_dep): C chèque, T traite, V virement, B carte bancaire.
     mod_dep: str = Field(default="C", pattern="^[CTVB]$")
     # Type de dépense (TDepense.Typ_dep): T technique.
@@ -422,6 +429,18 @@ class ReglementIn(BaseModel):
     # Comptabilisé in the feuille de caisse (and the journal de dépense) of the journal day of its date (the 15th, or the
     # last day of the month); otherwise it stays to comptabiliser (as a piece "à verser" not comptabilisée).
     comptabiliser: bool = False
+
+    @property
+    def hors_caisse(self) -> bool:
+        return self.regle_siege or self.pris_en_charge
+
+    @model_validator(mode="after")
+    def _required(self) -> "ReglementIn":
+        if self.hors_caisse:
+            self.comptabiliser = False  # never in the feuille de caisse
+        elif not self.num_piece.strip() or not self.code_banque.strip():
+            raise ValueError("N° pièce et compte banque obligatoires")
+        return self
 
 
 def journal_day(day: date) -> date:
@@ -439,7 +458,8 @@ def _settlement(payload: dict[str, Any]) -> ReglementIn | None:
     try:
         return ReglementIn(**raw)
     except (TypeError, ValueError) as exc:
-        raise HTTPException(status_code=422, detail="Règlement : renseignez le N° pièce, la date de règlement, le compte banque et le mode de dépense.") from exc
+        raise HTTPException(status_code=422, detail="Règlement : renseignez le N° pièce, la date de règlement, le compte banque et le mode de dépense "
+                                                    "(N° pièce et compte facultatifs si réglé par le siège ou pris en charge).") from exc
 
 
 # Type de la dépense technique of a claim, from its branch (TType_Branche): as the legacy payments.
@@ -462,10 +482,10 @@ def _store_settlement(db: Session, reglement: ReglementIn, numero: str, login: s
         raise HTTPException(status_code=422, detail="Renseignez le montant du règlement.")
     if claim["Code_Type_Branche"] is None:
         raise HTTPException(status_code=422, detail="Règlement : choisissez la branche du sinistre (elle donne le type de la dépense).")
-    if db.execute(text('SELECT 1 FROM dbo."TBanque" WHERE TRIM(code_banque) = :c'), {"c": compte}).first() is None:
+    if compte and db.execute(text('SELECT 1 FROM dbo."TBanque" WHERE TRIM(code_banque) = :c'), {"c": compte}).first() is None:
         raise HTTPException(status_code=422, detail=f"Compte banque {compte} inconnu.")
     sinistre = ((claim["Num_Sinistre_Compagnie_Assure"] or "").strip() or numero.strip())[:20]
-    if db.execute(
+    if piece and db.execute(
         text('SELECT 1 FROM dbo."TDepense" WHERE "Typ_dep" = \'T\' AND TRIM(sinistre) = :s AND TRIM(num_cheq) = :p LIMIT 1'), {"s": sinistre, "p": piece}
     ).first():
         raise HTTPException(status_code=409, detail=f"La pièce {piece} est déjà enregistrée comme règlement de ce sinistre.")
@@ -492,6 +512,12 @@ def _store_settlement(db: Session, reglement: ReglementIn, numero: str, login: s
             "type": CLAIM_EXPENSE_TYPES.get(int(claim["Code_Type_Branche"]), "T05"), "user": login,
         },
     )
+    if reglement.hors_caisse:
+        db.execute(text(HORS_CAISSE_DDL))
+        db.execute(text(
+            'INSERT INTO dbo."TDepenseHorsCaisse" (num_dep, motif, utilisateur, date_saisie) '
+            "VALUES (:n, :m, :u, now() AT TIME ZONE 'Africa/Tunis') ON CONFLICT (num_dep) DO UPDATE SET motif = EXCLUDED.motif"
+        ), {"n": num_dep, "m": "S" if reglement.regle_siege else "P", "u": login[:50]})
     if reglement.comptabiliser:
         # counted in the feuille de caisse of that day, as a dépense comptabilisée by its validation
         db.execute(text(

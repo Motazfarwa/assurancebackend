@@ -23,7 +23,7 @@ from sqlalchemy.orm import Session
 
 from app.auth import require_current_user
 from app.database import get_db
-from app.routers.journaux import ADJUSTMENT_DDL, CASH_EXPENSES_SQL, CASH_RECEIPTS_SQL, EXCLUDED_COMPANIES
+from app.routers.journaux import ADJUSTMENT_DDL, CASH_EXPENSES_SQL, HORS_CAISSE_DDL, CASH_RECEIPTS_SQL, EXCLUDED_COMPANIES
 
 router = APIRouter(prefix="/api/declaration-impot", tags=["Déclaration mensuelle d'impôt"])
 
@@ -99,6 +99,7 @@ def _feuilles(db: Session, debut: date, fin: date) -> list[dict[str, Any]]:
         'SELECT code_compagnie, TRIM(nom_compagnie) AS nom FROM dbo."TCompagnie" '
         "WHERE UPPER(TRIM(COALESCE(nom_compagnie, ''))) <> ALL(:excluded)"), {"excluded": EXCLUDED_COMPANIES}).mappings().all()}
     db.execute(text(ADJUSTMENT_DDL))
+    db.execute(text(HORS_CAISSE_DDL))
     adjusted = {(int(row["code_compagnie"]), row["jour"]): row for row in db.execute(text(
         'SELECT * FROM dbo."TFeuilleCaisseAjust" WHERE jour BETWEEN :d AND :f'), {"d": debut, "f": fin}).mappings().all()}
     db.execute(text("SET LOCAL enable_nestloop = off"))  # as the feuille de caisse (planner issue on the legacy tables)
