@@ -97,12 +97,20 @@ class AcompteIn(BaseModel):
     adresse: str = Field(default="", max_length=200)
     code_postal: str = Field(default="", max_length=10)
     activite: str = Field(default="", max_length=100)
+    code_tva: str = Field(default="", max_length=5)  # « N »
+    code_categorie: str = Field(default="", max_length=5)  # « P »
+    registre_commerce: str = Field(default="", max_length=30)
+    resultat: str = Field(default="R", pattern="^[RK]$")  # ر bénéfice / خ perte of the year before
     base: float = Field(ge=0)  # the impôt of the year before
+    plus_value: float = Field(default=0, ge=0)  # base théorique = base + moins-value − plus-value (note 4 of the form)
+    moins_value: float = Field(default=0, ge=0)
     excedent_declaration: float = Field(default=0, ge=0)
     avance_10: float = Field(default=0, ge=0)
+    avance_alcool: float = Field(default=0, ge=0)  # avance on the sales of boissons alcoolisées (télédéclaration)
     avance_1: float = Field(default=0, ge=0)
     excedent_precedent: float = Field(default=0, ge=0)
     acompte_paye: float = Field(default=0, ge=0)
+    penalites: float = Field(default=0, ge=0)  # الخطايا
     certificats: list[Certificat] = Field(default_factory=list, max_length=300)
 
 
