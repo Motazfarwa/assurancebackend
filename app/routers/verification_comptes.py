@@ -220,6 +220,11 @@ def verify(db: Session, debut: date, fin: date, releves: dict[str, float]) -> di
     return {"date_debut": debut.isoformat(), "date_fin": fin.isoformat(), "compagnies": result, "total": totals}
 
 
+def default_start(fin: date) -> date:
+    """The 16th of the month before the verification date (24/12/2026 → 16/11/2026; 10/01/2027 → 16/12/2026)."""
+    return date(fin.year - 1, 12, 16) if fin.month == 1 else date(fin.year, fin.month - 1, 16)
+
+
 def _saved(db: Session, fin: date) -> dict[str, Any] | None:
     row = db.execute(text('SELECT date_debut, releves, update_user, update_date FROM dbo."TVerificationComptes" WHERE date_fin = :f'), {"f": fin}).mappings().first()
     if not row:
@@ -231,7 +236,7 @@ def _saved(db: Session, fin: date) -> dict[str, Any] | None:
 @router.get("")
 def get_verification(
     date_fin: date = Query(...),
-    date_debut: date | None = Query(default=None, description="Empty: the start date of the verification saved for date_fin"),
+    date_debut: date | None = Query(default=None, description="Empty: the start saved for date_fin, else the 16th of the month before"),
     _: dict[str, Any] = Depends(require_module("599")),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
@@ -241,9 +246,9 @@ def get_verification(
         db.execute(text(TABLE_DDL))
         db.commit()
         saved = _saved(db, date_fin)
-        debut = date_debut or (date.fromisoformat(saved["date_debut"]) if saved else None)
-        if debut is None:
-            raise HTTPException(status_code=422, detail="Choisissez la date de départ.")
+        # the start: as saved with this verification, else the 16th of the month before (the feuille de caisse of the
+        # 2nd quinzaine of that month is remise in the month of the verification)
+        debut = date_debut or (date.fromisoformat(saved["date_debut"]) if saved else default_start(date_fin))
         if debut > date_fin:
             raise HTTPException(status_code=422, detail="La date de départ est après la date de vérification.")
         releves = {key: float(value) for key, value in (saved or {}).get("releves", {}).items() if value is not None}

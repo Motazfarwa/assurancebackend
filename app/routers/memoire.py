@@ -558,3 +558,59 @@ def send_memoire(code_client: str, payload: Envoi, user: dict[str, Any] = Depend
     # No WhatsApp API on the server: WhatsApp opens with the message written; the PDF (downloaded) is attached there.
     return {"canal": "whatsapp", "destinataire": number, "envoye": False, "fichier": name, "avertissement": robot_problem,
             "lien": f"https://wa.me/{number}?text={quote(payload.message)}"}
+
+
+class QuittanceEnvoi(BaseModel):
+    """A quittance printed in the browser (its PDF, base64), sent to the client with the message typed."""
+    canal: str = Field(pattern="^(email|whatsapp)$")
+    destinataire: str = Field(min_length=3, max_length=120)
+    sujet: str = Field(default="", max_length=200)
+    message: str = Field(default="", max_length=4000)
+    fichier: str = Field(min_length=5, max_length=120, pattern=r"^[\w .\-]+\.pdf$")
+    pdf: str = Field(min_length=20, max_length=8_000_000)
+
+
+@router.post("/{code_client}/quittance/envoyer")
+def send_quittance(code_client: str, payload: QuittanceEnvoi, user: dict[str, Any] = Depends(require_current_user), db: Session = Depends(get_db)) -> dict[str, Any]:
+    """« Envoyer » of the quittance printed: by email (with the PDF attached) or WhatsApp (the robot of the user's agency,
+    else the WhatsApp API, else a wa.me link with the message, the PDF downloaded to attach by hand), as the mémoire."""
+    code = code_client.strip()
+    agence = clients_restricted_to(db, user) or agence_of_user(db, user)
+    _client_of_user(db, code, user)
+    try:
+        pdf = base64.b64decode(payload.pdf, validate=True)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="Fichier PDF illisible.") from exc
+    if not pdf.startswith(b"%PDF"):
+        raise HTTPException(status_code=422, detail="Le fichier envoyé n’est pas un PDF.")
+    name, to = payload.fichier.strip(), payload.destinataire.strip()
+    if payload.canal == "email":
+        if not EMAIL_RE.match(to):
+            raise HTTPException(status_code=422, detail="Adresse email invalide.")
+        try:
+            _send_email(to, payload.sujet.strip() or f"Quittance de règlement – {AGENCY[0]}", payload.message, pdf, name, agence)
+        except Exception as exc:  # noqa: BLE001 - the reason is shown to the user
+            logger.warning("quittance %s: email to %s failed: %s", name, to, exc)
+            raise HTTPException(status_code=502, detail=f"L’email n’a pas pu être envoyé : {exc}") from exc
+        return {"canal": "email", "destinataire": to, "envoye": True, "fichier": name}
+    number = whatsapp_number(to)
+    if len(number) < 10:
+        raise HTTPException(status_code=422, detail="Numéro WhatsApp invalide.")
+    robot_problem = None
+    robot = whatsapp_robot.robot(agence)
+    if robot.configured():
+        try:
+            robot.send_document(number, pdf, name, payload.message)
+            return {"canal": "whatsapp", "destinataire": number, "envoye": True, "fichier": name}
+        except Exception as exc:  # noqa: BLE001 - the share fallback below is offered, with the reason
+            logger.warning("quittance %s: WhatsApp robot to %s failed: %s", name, number, exc)
+            robot_problem = f"Envoi direct impossible : {exc}"
+    if not robot_problem and settings.whatsapp_token and settings.whatsapp_phone_number_id:
+        try:
+            _send_whatsapp(number, payload.message, pdf, name)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("quittance %s: WhatsApp to %s failed: %s", name, number, exc)
+            raise HTTPException(status_code=502, detail=f"Le message WhatsApp n’a pas pu être envoyé : {exc}") from exc
+        return {"canal": "whatsapp", "destinataire": number, "envoye": True, "fichier": name}
+    return {"canal": "whatsapp", "destinataire": number, "envoye": False, "fichier": name, "avertissement": robot_problem,
+            "lien": f"https://wa.me/{number}?text={quote(payload.message)}"}
