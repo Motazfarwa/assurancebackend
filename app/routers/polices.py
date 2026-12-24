@@ -834,6 +834,7 @@ def search_polices(
                     p.code_compagnie,
                     p.code_branche,
                     b.nom_branche,
+                    TRIM(co.nom_compagnie) AS nom_compagnie,
                     p.effet,
                     p.expiration,
                     p.etat,
@@ -850,6 +851,7 @@ def search_polices(
                     LIMIT 1
                 ) b ON TRUE
                 LEFT JOIN dbo."TPoliceRevalorisation" rv ON rv.num_int = TRIM(p.num_int)
+                LEFT JOIN dbo."TCompagnie" co ON co.code_compagnie = p.code_compagnie
                 WHERE {where_sql}
                 ORDER BY p.effet DESC NULLS LAST, p.num_police, p.num_int
                 {limit_sql}

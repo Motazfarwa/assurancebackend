@@ -1,4 +1,5 @@
 """Search of policies and receipts across clients (filters of the "Polices du client" / "Quittances de la police" windows)."""
+import re
 from datetime import date, timedelta
 from typing import Any
 
@@ -245,6 +246,7 @@ def receipt_print(num_quittance: str, db: Session = Depends(get_db)) -> dict[str
     ), {"c": police["code_compagnie"] if police else None}).mappings().first() if police else None
     client = db.execute(text(
         'SELECT TRIM(code_client) AS code_client, TRIM(nom_client) AS nom_client, TRIM("Type_Client") AS type_client, '
+        'TRIM("Nom") AS nom, TRIM("Prenom") AS prenom, '
         "COALESCE(NULLIF(TRIM(adresse), ''), NULLIF(TRIM(adresse_b), '')) AS adresse, "
         """COALESCE(NULLIF(TRIM(ville), ''), NULLIF(TRIM(ville_b), '')) AS ville FROM dbo."TClient" WHERE TRIM(code_client) = :c LIMIT 1"""
     ), {"c": str(q["code_client"] or "").strip()}).mappings().first()
@@ -276,7 +278,11 @@ def receipt_print(num_quittance: str, db: Session = Depends(get_db)) -> dict[str
             "code_client": client["code_client"] if client else str(q["code_client"] or "").strip(),
             "nom_client": client["nom_client"] if client else "",
             "societe": bool(client and (client["type_client"] or "").upper().startswith("S")),
-            "adresse": " ".join(part for part in ((client["adresse"] if client else ""), (client["ville"] if client else "")) if _meaningful(part)),
+            # a particulier: its Nom and Prénom as on its file (an empty Prénom: the whole name is in Nom)
+            "nom": _meaningful(client["nom"]) if client else "", "prenom": _meaningful(client["prenom"]) if client else "",
+            # a placeholder (« S », « . », « 0 »: no two letters) is not printed
+            "adresse": " ".join(part.strip() for part in ((client["adresse"] if client else ""), (client["ville"] if client else ""))
+                                if part and re.search(r"[^\W\d_].*[^\W\d_]", part.strip())),
         },
         "montants": {
             "prime_nette": plain(q["prime_net"]), "accessoires": plain(q["frais_quit"]),
