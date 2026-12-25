@@ -100,6 +100,7 @@ class MoisSalaire(BaseModel):
     imposable: float = Field(default=0, ge=0)
     irpp: float = Field(default=0, ge=0)
     css: float = Field(default=0, ge=0)
+    net: float | None = Field(default=None, ge=0)  # net servi typed; None: imposable − IRPP − CSS
 
 
 class Salarie(BaseModel):

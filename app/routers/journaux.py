@@ -29,7 +29,10 @@ from sqlalchemy.orm import Session
 
 from app.auth import require_current_user
 from app.database import get_db
+from app.agences import HAMMAMET_VILLE_SQL
 from app.routers.access import is_admin
+from app.routers.clients import ensure_contact_columns
+from app.routers.impayes import FIRST_ADDRESS
 
 
 router = APIRouter(prefix="/api/journaux", tags=["Journaux techniques"], dependencies=[Depends(require_current_user)])
@@ -1065,12 +1068,20 @@ def daily_financial(
 # what the client paid on them (montant - solde of the quittance: many are settled without a RDetRegCli line), what is
 # still to pay (solde), the commissions, and the claims paid to the client in the period (TDepense 'T'
 # of nature S). Optional filters: one company, one client, one police; état: tous, comptabilisé, en instance, ristournes.
+# The client's agency, as in the État des impayés: the one it is « rattaché » to in its file, else Hammamet when the ville
+# of its address is Hammamet / Mrezga, else Tunis.
+AGENCE_CLIENT_SQL = (f"COALESCE(NULLIF(LOWER(TRIM(c.agence_rattachement)), ''), CASE WHEN COALESCE(CASE WHEN {FIRST_ADDRESS} "
+                     "THEN TRIM(c.ville) ELSE TRIM(c.ville_b) END, '') ~* :ville_hammamet THEN 'hammamet' ELSE 'tunis' END)")
 ACCOUNTS_SQL = """
 WITH pol AS MATERIALIZED (  -- the policies of the company / the police asked for (none asked: not used)
     SELECT TRIM(num_int) AS num_int, TRIM(num_police) AS num_police FROM dbo."TPolice"
     WHERE (CAST(:compagnie AS int) IS NOT NULL OR CAST(:police AS text) IS NOT NULL)
       AND (CAST(:compagnie AS int) IS NULL OR code_compagnie = CAST(:compagnie AS int))
       AND (CAST(:police AS text) IS NULL OR TRIM(num_int) = CAST(:police AS text) OR TRIM(num_police) = CAST(:police AS text))
+),
+ag AS MATERIALIZED (  -- the clients of the agency asked for (none asked: not used)
+    SELECT DISTINCT TRIM(c.code_client) AS code_client FROM dbo."TClient" c
+    WHERE CAST(:agence AS text) IS NOT NULL AND __AGENCE_SQL__ = CAST(:agence AS text)
 ),
 q AS MATERIALIZED (
     SELECT q.num_quittance, TRIM(q.code_client) AS code_client, TRIM(COALESCE(q.type_quittance, '')) = 'R' AS ristourne,
@@ -1087,6 +1098,7 @@ q AS MATERIALIZED (
             CASE WHEN TRIM(COALESCE(q.type_quittance, '')) = 'R' THEN COALESCE(q.date_emission, q.echeance) ELSE q.echeance END >= CAST(:debut AS date)
         AND CASE WHEN TRIM(COALESCE(q.type_quittance, '')) = 'R' THEN COALESCE(q.date_emission, q.echeance) ELSE q.echeance END < CAST(:fin AS date)))
       AND (CAST(:client AS text) IS NULL OR TRIM(q.code_client) = CAST(:client AS text))
+      AND (CAST(:agence AS text) IS NULL OR TRIM(q.code_client) IN (SELECT code_client FROM ag))
       AND (CAST(:compagnie AS int) IS NULL AND CAST(:police AS text) IS NULL OR TRIM(q.num_int) IN (SELECT num_int FROM pol))
       AND CASE CAST(:etat AS text)
             WHEN 'comptabilise' THEN COALESCE(q."Comptabiliser", 'N') = 'O'
@@ -1111,6 +1123,7 @@ sin AS (
     WHERE TRIM(d."Typ_dep") = 'T' AND TRIM(COALESCE(to_jsonb(t)->>'Nat_quit', to_jsonb(t)->>'nat_quit')) = 'S' AND CAST(:etat AS text) <> 'ristourne'
       AND (CAST(:debut AS date) IS NULL OR (d.date_dep >= CAST(:debut AS date) AND d.date_dep < CAST(:fin AS date)))
       AND (CAST(:client AS text) IS NULL OR TRIM(d.code_client) = CAST(:client AS text))
+      AND (CAST(:agence AS text) IS NULL OR TRIM(d.code_client) IN (SELECT code_client FROM ag))
       AND (CAST(:compagnie AS int) IS NULL AND CAST(:police AS text) IS NULL OR TRIM(d.num_police) IN (SELECT num_police FROM pol))
       AND CASE CAST(:etat AS text)
             WHEN 'comptabilise' THEN COALESCE(d."Comptabiliser", 'N') = 'O'
@@ -1128,6 +1141,7 @@ FROM quit FULL JOIN sin ON sin.code_client = quit.code_client
 ORDER BY ROUND(COALESCE(quit.commission, 0)::numeric, 3) DESC,
          CASE WHEN COALESCE(quit.code_client, sin.code_client) ~ '^[0-9]+$' THEN CAST(COALESCE(quit.code_client, sin.code_client) AS bigint) END NULLS LAST, 1
 """
+ACCOUNTS_SQL = ACCOUNTS_SQL.replace("__AGENCE_SQL__", AGENCE_CLIENT_SQL)
 ACCOUNT_TOTALS = ("prime", "ristourne", "sinistre", "reglement", "reste", "commission")
 
 # The detail (what an employee sees): every quittance of the same selection, with its company, échéance, police and
@@ -1138,6 +1152,10 @@ WITH pol AS MATERIALIZED (
     WHERE (CAST(:compagnie AS int) IS NOT NULL OR CAST(:police AS text) IS NOT NULL)
       AND (CAST(:compagnie AS int) IS NULL OR code_compagnie = CAST(:compagnie AS int))
       AND (CAST(:police AS text) IS NULL OR TRIM(num_int) = CAST(:police AS text) OR TRIM(num_police) = CAST(:police AS text))
+),
+ag AS MATERIALIZED (  -- the clients of the agency asked for (none asked: not used)
+    SELECT DISTINCT TRIM(c.code_client) AS code_client FROM dbo."TClient" c
+    WHERE CAST(:agence AS text) IS NOT NULL AND __AGENCE_SQL__ = CAST(:agence AS text)
 ),
 q AS MATERIALIZED (
     SELECT TRIM(q.code_client) AS code_client, q.echeance::date AS echeance, TRIM(q.num_int) AS num_int,
@@ -1156,6 +1174,7 @@ q AS MATERIALIZED (
             CASE WHEN TRIM(COALESCE(q.type_quittance, '')) = 'R' THEN COALESCE(q.date_emission, q.echeance) ELSE q.echeance END >= CAST(:debut AS date)
         AND CASE WHEN TRIM(COALESCE(q.type_quittance, '')) = 'R' THEN COALESCE(q.date_emission, q.echeance) ELSE q.echeance END < CAST(:fin AS date)))
       AND (CAST(:client AS text) IS NULL OR TRIM(q.code_client) = CAST(:client AS text))
+      AND (CAST(:agence AS text) IS NULL OR TRIM(q.code_client) IN (SELECT code_client FROM ag))
       AND (CAST(:compagnie AS int) IS NULL AND CAST(:police AS text) IS NULL OR TRIM(q.num_int) IN (SELECT num_int FROM pol))
       AND (TRIM(COALESCE(q.type_quittance, '')) = 'R') = (CAST(:etat AS text) = 'ristourne')
       AND CASE CAST(:etat AS text)
@@ -1176,7 +1195,7 @@ SELECT q.code_client,
 FROM q LEFT JOIN p ON p.num_int = q.num_int
 ORDER BY CASE WHEN q.code_client ~ '^[0-9]+$' THEN CAST(q.code_client AS bigint) END NULLS LAST, q.code_client,
          nom_compagnie NULLS LAST, q.echeance, q.num_quittance
-"""
+""".replace("__AGENCE_SQL__", AGENCE_CLIENT_SQL)
 
 
 @router.get("/comptes-clients")
@@ -1188,6 +1207,7 @@ def client_accounts(
     police: str | None = Query(default=None, max_length=30),
     etat: str = Query("tous", pattern="^(tous|comptabilise|instance|ristourne)$"),
     presentation: str = Query("synthese", pattern="^(synthese|detail)$"),
+    agence: str = Query("tous", pattern="^(tous|tunis|hammamet)$"),
     user: dict[str, Any] = Depends(require_current_user),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
@@ -1203,8 +1223,10 @@ def client_accounts(
     params = {
         "debut": debut, "fin": fin + timedelta(days=1) if fin else None, "compagnie": code_compagnie,
         "client": (code_client or "").strip() or None, "police": (police or "").strip() or None, "etat": etat,
+        "agence": None if agence == "tous" else agence, "ville_hammamet": HAMMAMET_VILLE_SQL,
     }
     try:
+        ensure_contact_columns(db)  # agence_rattachement, read by the agency filter
         rows = db.execute(text(ACCOUNT_LINES_SQL if presentation == "detail" else ACCOUNTS_SQL), params).mappings().all()
     except SQLAlchemyError as exc:
         raise _fail(exc) from exc
