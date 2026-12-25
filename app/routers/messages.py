@@ -1,8 +1,8 @@
-"""Messages types of the agency, kept in one place (module « Message mémoire de règlement »).
+"""Messages types of the agency, kept in one place (module « Messages types », one tab per message).
 
-The message sent with the mémoire de règlement, by WhatsApp or by email, is written once here and offered in both
-sending windows (it can still be changed there before sending). Placeholders, replaced when the window opens:
-{client} name of the client, {date} today, {quittances} « 3 quittances impayées », {nombre} 3, {total} « 322,371 TND ».
+Each message sent to the clients by WhatsApp or by email is written once here and offered in its sending window (it can
+still be changed there before sending): the mémoire de règlement, the déclaration de sinistre, the quittance and the
+list of the polices. Their placeholders ({client}, {date}…) are replaced by the app when the window opens.
 Kept in dbo."TMessageType" (created when first saved); until then the app's default message is used.
 """
 from datetime import datetime
@@ -19,7 +19,7 @@ from app.database import get_db
 
 router = APIRouter(prefix="/api/messages", tags=["Messages"], dependencies=[Depends(require_current_user)])
 
-KINDS = {"memoire": "Mémoire de règlement"}
+KINDS = {"memoire": "Mémoire de règlement", "sinistre": "Déclaration de sinistre", "quittance": "Quittance", "polices": "Liste des polices"}
 DDL = """
     CREATE TABLE IF NOT EXISTS dbo."TMessageType" (
         cle character varying(30) PRIMARY KEY,
