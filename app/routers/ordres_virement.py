@@ -31,13 +31,16 @@ DDL = """CREATE TABLE IF NOT EXISTS dbo."TOrdreVirementCompte" (
     update_date timestamp NOT NULL DEFAULT now()
 )"""
 FIELDS = ("beneficiaire", "banque", "adresse", "iban", "banque_debit", "compte_debit")
-# The details of the agency's own letters (GAT, 15/12/2026), used until others are saved. Nothing is known for the other
-# compagnies: they are typed once.
+# The details of the agency's own letters (GAT, 15/12/2026; MAGHREBIA: « RS COMM MAGHREBIA » and « Agence RS COMM
+# MAGHREBIA », 15/12/2026), used until others are saved. Nothing is known for the other compagnies (BH: its letters
+# known are the commission ones, paid to the agency): they are typed once.
 KNOWN: dict[int, dict[str, str]] = {
     0: {"beneficiaire": "WALID JEMMALI AGENCE", "banque": "ATTIJARI BANK", "adresse": "Mutuelle Ville",
         "iban": "TN5904076161009519496588", "banque_debit": "", "compte_debit": ""},
     9: {"beneficiaire": "GAT ASSURANCES", "banque": "BIAT", "adresse": "TUNIS", "iban": "TN5908005000651000780671",
         "banque_debit": "ATTIJARI BANK Mutuelle Ville", "compte_debit": "04076161009424923237"},
+    3: {"beneficiaire": "MAGHREBIA ASSURANCES", "banque": "ATTIJARI BANK", "adresse": "LE BELVEDERE", "iban": "TN5904105044404700652566",
+        "banque_debit": "ATTIJARI BANK Mutuelle Ville", "compte_debit": "04076161009437837914"},
 }
 
 

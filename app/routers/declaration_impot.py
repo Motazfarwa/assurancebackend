@@ -7,6 +7,10 @@
   its « Montant à déclarer » as the feuille de caisse computes it (the net commission before its RS), or the amount kept
   by the user on the feuille (± 1 DT, dbo."TFeuilleCaisseAjust"). The lines may be corrected and saved with the month.
 
+- Other retenues à la source, typed each month and added to the IRPP to pay: the loyers of Tunis and of Hammamet, a
+  service (its objet and its amount) and the revenus de placement. The column irpp stays the RS on the salaires (the
+  Bilan and the Déclaration employeur read it as such).
+
 dbo."TDeclarationImpot" (app table, not in the old software, untouched by the .BAK syncs) keeps one row per month.
 """
 import json
@@ -38,6 +42,13 @@ CREATE TABLE IF NOT EXISTS dbo."TDeclarationImpot" (
     update_user varchar(50), update_date timestamp NOT NULL DEFAULT now()
 )
 """
+# the other retenues à la source (added after the first months were saved: 0 for those)
+RS_DDL = """ALTER TABLE dbo."TDeclarationImpot"
+    ADD COLUMN IF NOT EXISTS rs_loyer_tunis numeric(14, 3) NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS rs_loyer_hammamet numeric(14, 3) NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS rs_service_objet varchar(100),
+    ADD COLUMN IF NOT EXISTS rs_service numeric(14, 3) NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS rs_placement numeric(14, 3) NOT NULL DEFAULT 0"""
 
 
 def _fail(exc: SQLAlchemyError) -> HTTPException:
@@ -143,10 +154,14 @@ def get_declaration(mois: str = Query(..., pattern=r"^\d{4}-\d{2}$"), _: dict[st
     debut, fin = _month(mois)
     try:
         db.execute(text(TABLE_DDL))
+        db.execute(text(RS_DDL))
         db.commit()
         row = db.execute(text('SELECT * FROM dbo."TDeclarationImpot" WHERE mois = :m'), {"m": mois}).mappings().first()
+        # kept from the latest month: the déclarant, the salaires and the loyers (the same each month); not the service
+        # nor the placements
         previous = None if row else db.execute(text(
-            'SELECT declarant, matricule_fiscal, adresse, salaire_brut, salaire_imposable, irpp, css FROM dbo."TDeclarationImpot" '
+            'SELECT declarant, matricule_fiscal, adresse, salaire_brut, salaire_imposable, irpp, css, rs_loyer_tunis, rs_loyer_hammamet '
+            'FROM dbo."TDeclarationImpot" '
             'WHERE mois < :m ORDER BY mois DESC LIMIT 1'),
             {"m": mois}).mappings().first()
         feuilles = _feuilles(db, debut, fin)
@@ -175,6 +190,11 @@ class DeclarationIn(BaseModel):
     salaire_imposable: float = Field(ge=0)
     irpp: float = Field(ge=0)
     css: float = Field(ge=0)
+    rs_loyer_tunis: float = Field(default=0, ge=0)
+    rs_loyer_hammamet: float = Field(default=0, ge=0)
+    rs_service_objet: str | None = Field(default=None, max_length=100)
+    rs_service: float = Field(default=0, ge=0)
+    rs_placement: float = Field(default=0, ge=0)
     # the chiffre d'affaires lines as corrected by the user; null: the feuilles de caisse of the month
     lignes: list[Ligne] | None = Field(default=None, max_length=500)
 
@@ -186,15 +206,23 @@ def save_declaration(payload: DeclarationIn, user: dict[str, Any] = Depends(requ
         "m": payload.mois, "d": (payload.declarant or "").strip() or None, "mf": (payload.matricule_fiscal or "").strip() or None,
         "a": (payload.adresse or "").strip() or None, "sb": round(payload.salaire_brut, 3), "si": round(payload.salaire_imposable, 3),
         "i": round(payload.irpp, 3), "c": round(payload.css, 3), "u": str(user.get("sub", ""))[:50],
+        "lt": round(payload.rs_loyer_tunis, 3), "lh": round(payload.rs_loyer_hammamet, 3), "rp": round(payload.rs_placement, 3),
+        # a service without its objet is not declared
+        "so": (payload.rs_service_objet or "").strip() or None,
+        "rv": round(payload.rs_service, 3) if (payload.rs_service_objet or "").strip() else 0,
         "l": None if payload.lignes is None else json.dumps([{"libelle": line.libelle.strip(), "montant": round(line.montant, 3)} for line in payload.lignes]),
     }
     try:
         db.execute(text(TABLE_DDL))
+        db.execute(text(RS_DDL))
         db.execute(text(
-            'INSERT INTO dbo."TDeclarationImpot" (mois, declarant, matricule_fiscal, adresse, salaire_brut, salaire_imposable, irpp, css, lignes, update_user, update_date) '
-            "VALUES (:m, :d, :mf, :a, :sb, :si, :i, :c, CAST(:l AS jsonb), :u, now() AT TIME ZONE 'Africa/Tunis') "
+            'INSERT INTO dbo."TDeclarationImpot" (mois, declarant, matricule_fiscal, adresse, salaire_brut, salaire_imposable, irpp, css, '
+            'rs_loyer_tunis, rs_loyer_hammamet, rs_service_objet, rs_service, rs_placement, lignes, update_user, update_date) '
+            "VALUES (:m, :d, :mf, :a, :sb, :si, :i, :c, :lt, :lh, :so, :rv, :rp, CAST(:l AS jsonb), :u, now() AT TIME ZONE 'Africa/Tunis') "
             "ON CONFLICT (mois) DO UPDATE SET declarant = EXCLUDED.declarant, matricule_fiscal = EXCLUDED.matricule_fiscal, adresse = EXCLUDED.adresse, "
             "salaire_brut = EXCLUDED.salaire_brut, salaire_imposable = EXCLUDED.salaire_imposable, irpp = EXCLUDED.irpp, css = EXCLUDED.css, "
+            "rs_loyer_tunis = EXCLUDED.rs_loyer_tunis, rs_loyer_hammamet = EXCLUDED.rs_loyer_hammamet, rs_service_objet = EXCLUDED.rs_service_objet, "
+            "rs_service = EXCLUDED.rs_service, rs_placement = EXCLUDED.rs_placement, "
             "lignes = EXCLUDED.lignes, update_user = EXCLUDED.update_user, update_date = EXCLUDED.update_date"), values)
         db.commit()
     except SQLAlchemyError as exc:
