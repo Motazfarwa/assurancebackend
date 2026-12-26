@@ -59,7 +59,8 @@ def _fail(exc: SQLAlchemyError) -> HTTPException:
 
 # Companies the agency keeps no journal or feuille de caisse for.
 # BH ASSURANCES has its journals and feuille de caisse like the others.
-EXCLUDED_COMPANIES = ["STAR", "SALIM", "MAE", "EL AMANA TAKAFUL", "EUROP ASSISTANCE"]
+# BIAT archived (26/12/2026): 3 polices, its last quittance entered in 2007.
+EXCLUDED_COMPANIES = ["STAR", "SALIM", "MAE", "EL AMANA TAKAFUL", "EUROP ASSISTANCE", "BIAT"]
 
 
 @router.get("/compagnies")
