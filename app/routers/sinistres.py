@@ -482,8 +482,13 @@ def _store_settlement(db: Session, reglement: ReglementIn, numero: str, login: s
         raise HTTPException(status_code=422, detail="Renseignez le montant du règlement.")
     if claim["Code_Type_Branche"] is None:
         raise HTTPException(status_code=422, detail="Règlement : choisissez la branche du sinistre (elle donne le type de la dépense).")
-    if compte and db.execute(text('SELECT 1 FROM dbo."TBanque" WHERE TRIM(code_banque) = :c'), {"c": compte}).first() is None:
-        raise HTTPException(status_code=422, detail=f"Compte banque {compte} inconnu.")
+    if compte:
+        account = db.execute(text('SELECT TRIM("Type_Dep") AS type_dep FROM dbo."TBanque" WHERE TRIM(code_banque) = :c'), {"c": compte}).mappings().first()
+        if account is None:
+            raise HTTPException(status_code=422, detail=f"Compte banque {compte} inconnu.")
+        # a claim is paid from a compte technique: every règlement in the data is (the frais généraux accounts, D / F, never)
+        if (account["type_dep"] or "T").upper() in ("D", "F"):
+            raise HTTPException(status_code=422, detail=f"Le compte {compte} est un compte de frais généraux : choisissez un compte technique.")
     sinistre = ((claim["Num_Sinistre_Compagnie_Assure"] or "").strip() or numero.strip())[:20]
     if piece and db.execute(
         text('SELECT 1 FROM dbo."TDepense" WHERE "Typ_dep" = \'T\' AND TRIM(sinistre) = :s AND TRIM(num_cheq) = :p LIMIT 1'), {"s": sinistre, "p": piece}
