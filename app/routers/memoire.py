@@ -347,23 +347,36 @@ def memoire_pdf(client: dict[str, Any], rows: list[dict[str, Any]],
     return pdf.output()
 
 
-# The mémoires sent (app table, created when the first one is sent): the Etat des impayés shows when each client last
-# received its mémoire.
+# The documents sent to the clients (app table, created when the first one is sent): the Etat des impayés shows when each
+# client last received its mémoire, the mémoire and the Gestion des sinistres the last one sent to the client searched.
+# objet: memoire, sinistre, quittance or polices (the rows sent before this column existed are mémoires).
 ENVOIS_DDL = """
 CREATE TABLE IF NOT EXISTS dbo."TMemoireEnvoi" (
     id serial PRIMARY KEY, code_client varchar(8) NOT NULL, canal varchar(10) NOT NULL, destinataire varchar(200),
     utilisateur varchar(60), date_envoi timestamptz NOT NULL DEFAULT now()
 )
 """
+ENVOIS_OBJET_DDL = """ALTER TABLE dbo."TMemoireEnvoi" ADD COLUMN IF NOT EXISTS objet varchar(12) NOT NULL DEFAULT 'memoire'"""
+OBJETS = ("memoire", "sinistre", "quittance", "polices")
 
 
-def _record_send(db: Session, code: str, canal: str, to: str, user: dict[str, Any]) -> str | None:
-    """Notes the mémoire sent; returns its date. A failure here never undoes the sending."""
+def _envois_ready(db: Session) -> bool:
+    """True when the table exists (its objet column then added if missing); False when nothing was ever sent."""
+    if not db.execute(text("SELECT to_regclass('dbo.\"TMemoireEnvoi\"')")).scalar():
+        return False
+    db.execute(text(ENVOIS_OBJET_DDL))
+    db.commit()
+    return True
+
+
+def _record_send(db: Session, code: str, canal: str, to: str, user: dict[str, Any], objet: str = "memoire") -> str | None:
+    """Notes the document sent; returns its date. A failure here never undoes the sending."""
     try:
         db.execute(text(ENVOIS_DDL))
+        db.execute(text(ENVOIS_OBJET_DDL))
         sent = db.execute(
-            text('INSERT INTO dbo."TMemoireEnvoi" (code_client, canal, destinataire, utilisateur) VALUES (:c, :k, :d, :u) RETURNING date_envoi'),
-            {"c": code[:8], "k": canal, "d": to[:200], "u": str(user.get("sub") or "")[:60]},
+            text('INSERT INTO dbo."TMemoireEnvoi" (code_client, canal, destinataire, utilisateur, objet) VALUES (:c, :k, :d, :u, :o) RETURNING date_envoi'),
+            {"c": code[:8], "k": canal, "d": to[:200], "u": str(user.get("sub") or "")[:60], "o": objet},
         ).scalar()
         db.commit()
         return sent.isoformat() if sent else None
@@ -377,10 +390,10 @@ def _record_send(db: Session, code: str, canal: str, to: str, user: dict[str, An
 def last_sendings(canal: str = Query(pattern="^(email|whatsapp)$"), db: Session = Depends(get_db)) -> dict[str, Any]:
     """The date each client was last sent its mémoire by this canal: { code_client: date }."""
     try:
-        if not db.execute(text("SELECT to_regclass('dbo.\"TMemoireEnvoi\"')")).scalar():
+        if not _envois_ready(db):
             return {"envois": {}}
         rows = db.execute(
-            text('SELECT TRIM(code_client) AS code, MAX(date_envoi) AS dernier FROM dbo."TMemoireEnvoi" WHERE canal = :k GROUP BY TRIM(code_client)'),
+            text('SELECT TRIM(code_client) AS code, MAX(date_envoi) AS dernier FROM dbo."TMemoireEnvoi" WHERE canal = :k AND objet = \'memoire\' GROUP BY TRIM(code_client)'),
             {"k": canal},
         ).all()
     except Exception as exc:  # noqa: BLE001
@@ -391,6 +404,25 @@ def last_sendings(canal: str = Query(pattern="^(email|whatsapp)$"), db: Session 
 
 def _file_name(code: str) -> str:
     return f"memoire_reglement_{code}_{date.today():%Y%m%d}.pdf"
+
+
+@router.get("/{code_client}/dernier-envoi")
+def last_sending(code_client: str, objet: str = Query(default="memoire", pattern="^(memoire|sinistre|quittance|polices)$"),
+                 user: dict[str, Any] = Depends(require_current_user), db: Session = Depends(get_db)) -> dict[str, Any]:
+    """The last document of this kind sent to the client (any canal): { dernier: { date, canal, destinataire } | null }."""
+    code = code_client.strip()
+    _client_of_user(db, code, user)
+    try:
+        if not _envois_ready(db):
+            return {"objet": objet, "dernier": None}
+        row = db.execute(
+            text('SELECT date_envoi, canal, destinataire FROM dbo."TMemoireEnvoi" WHERE TRIM(code_client) = :c AND objet = :o ORDER BY date_envoi DESC LIMIT 1'),
+            {"c": code, "o": objet},
+        ).first()
+    except Exception as exc:  # noqa: BLE001
+        db.rollback()
+        raise HTTPException(status_code=503, detail=f"Base de données indisponible : {str(getattr(exc, 'orig', exc))[:200]}") from exc
+    return {"objet": objet, "dernier": {"date": row[0].isoformat(), "canal": row[1], "destinataire": row[2]} if row else None}
 
 
 @router.get("/{code_client}/contacts")
@@ -568,6 +600,7 @@ class QuittanceEnvoi(BaseModel):
     message: str = Field(default="", max_length=4000)
     fichier: str = Field(min_length=5, max_length=120, pattern=r"^[\w .\-]+\.pdf$")
     pdf: str = Field(min_length=20, max_length=8_000_000)
+    objet: str = Field(default="quittance", pattern="^(quittance|sinistre|polices)$")  # what is sent, kept with its date
 
 
 @router.post("/{code_client}/quittance/envoyer")
@@ -592,7 +625,7 @@ def send_quittance(code_client: str, payload: QuittanceEnvoi, user: dict[str, An
         except Exception as exc:  # noqa: BLE001 - the reason is shown to the user
             logger.warning("quittance %s: email to %s failed: %s", name, to, exc)
             raise HTTPException(status_code=502, detail=f"L’email n’a pas pu être envoyé : {exc}") from exc
-        return {"canal": "email", "destinataire": to, "envoye": True, "fichier": name}
+        return {"canal": "email", "destinataire": to, "envoye": True, "fichier": name, "date_envoi": _record_send(db, code, "email", to, user, payload.objet)}
     number = whatsapp_number(to)
     if len(number) < 10:
         raise HTTPException(status_code=422, detail="Numéro WhatsApp invalide.")
@@ -601,7 +634,7 @@ def send_quittance(code_client: str, payload: QuittanceEnvoi, user: dict[str, An
     if robot.configured():
         try:
             robot.send_document(number, pdf, name, payload.message)
-            return {"canal": "whatsapp", "destinataire": number, "envoye": True, "fichier": name}
+            return {"canal": "whatsapp", "destinataire": number, "envoye": True, "fichier": name, "date_envoi": _record_send(db, code, "whatsapp", number, user, payload.objet)}
         except Exception as exc:  # noqa: BLE001 - the share fallback below is offered, with the reason
             logger.warning("quittance %s: WhatsApp robot to %s failed: %s", name, number, exc)
             robot_problem = f"Envoi direct impossible : {exc}"
@@ -611,6 +644,6 @@ def send_quittance(code_client: str, payload: QuittanceEnvoi, user: dict[str, An
         except Exception as exc:  # noqa: BLE001
             logger.warning("quittance %s: WhatsApp to %s failed: %s", name, number, exc)
             raise HTTPException(status_code=502, detail=f"Le message WhatsApp n’a pas pu être envoyé : {exc}") from exc
-        return {"canal": "whatsapp", "destinataire": number, "envoye": True, "fichier": name}
+        return {"canal": "whatsapp", "destinataire": number, "envoye": True, "fichier": name, "date_envoi": _record_send(db, code, "whatsapp", number, user, payload.objet)}
     return {"canal": "whatsapp", "destinataire": number, "envoye": False, "fichier": name, "avertissement": robot_problem,
             "lien": f"https://wa.me/{number}?text={quote(payload.message)}"}
