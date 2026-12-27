@@ -20,6 +20,8 @@ from app.database import get_db
 router = APIRouter(prefix="/api/messages", tags=["Messages"], dependencies=[Depends(require_current_user)])
 
 KINDS = {"memoire": "Mémoire de règlement", "sinistre": "Déclaration de sinistre", "quittance": "Quittance", "polices": "Liste des polices"}
+# the same messages in Italian, sent to the clients of Italian nationality (key followed by « _it »)
+KINDS.update({f"{cle}_it": f"{titre} (italien)" for cle, titre in list(KINDS.items())})
 DDL = """
     CREATE TABLE IF NOT EXISTS dbo."TMessageType" (
         cle character varying(30) PRIMARY KEY,

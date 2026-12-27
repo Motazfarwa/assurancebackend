@@ -608,7 +608,20 @@ def update_sinistre(numero: str, payload: dict[str, Any], user: dict[str, Any] =
 
 
 @router.delete("/{numero}", status_code=204)
-def delete_sinistre(numero: str, db: Session = Depends(get_db)) -> None:
+def delete_sinistre(numero: str, user: dict[str, Any] = Depends(require_current_user), db: Session = Depends(get_db)) -> None:
+    """Only the administrator deletes a sinistre (with its suivi). One whose règlement is in the dépenses (TDepense,
+    shown in the journal and the feuille de caisse) is not deleted: that dépense is removed first."""
+    from app.routers.access import is_admin
+    if not is_admin(user):
+        raise HTTPException(status_code=403, detail="Seul l’administrateur peut supprimer un sinistre.")
+    claim = db.execute(text('SELECT "Num_Sinistre_Compagnie_Assure" FROM dbo."Sinistre" WHERE TRIM("Num_Sinistre_Agence") = :n'), {"n": numero.strip()}).first()
+    if claim is None:
+        raise HTTPException(status_code=404, detail="Sinistre introuvable.")
+    # the règlement is stored under the compagnie's claim number, else the agency's (as _store_settlement)
+    sinistre = ((claim[0] or "").strip() or numero.strip())[:20]
+    paid = db.execute(text('SELECT COUNT(*) FROM dbo."TDepense" WHERE "Typ_dep" = \'T\' AND TRIM(sinistre) = :s'), {"s": sinistre}).scalar()
+    if paid:
+        raise HTTPException(status_code=409, detail=f"Ce sinistre a {paid} règlement(s) enregistré(s) dans les dépenses : supprimez d’abord le règlement.")
     try:
         result = db.execute(text('DELETE FROM dbo."Sinistre" WHERE TRIM("Num_Sinistre_Agence") = :n'), {"n": numero.strip()})
         if result.rowcount == 0:
