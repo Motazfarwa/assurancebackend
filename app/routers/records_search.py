@@ -275,6 +275,13 @@ def receipt_print(num_quittance: str, db: Session = Depends(get_db)) -> dict[str
         'FROM dbo."RDetRegCli" d JOIN dbo."TRegCli" r ON r.num_reg_cli = d."Num_reg_cli" '
         'WHERE TRIM(d."Num_quitance") = :n ORDER BY r.date_reg_cli'
     ), {"n": num_quittance.strip()}).mappings().all()
+    # the pièces entered for it (Saisir pièce de règlement) not yet a règlement (en instance): their type (C chèque,
+    # T traite) and N° give how it is paid when it has no règlement
+    pieces = db.execute(text(
+        'SELECT UPPER(TRIM(COALESCE(NULLIF(TRIM(r."TypeP"), \'\'), p.typep))) AS mode, TRIM(r."NumP") AS piece, p.datep::date AS date '
+        'FROM dbo."RPiece" r LEFT JOIN dbo."TPiece" p ON TRIM(p.nump) = TRIM(r."NumP") AND TRIM(p.code_client) = TRIM(r."Code_Client") '
+        'WHERE TRIM(r."Num_Quittance") = :n ORDER BY p.datep NULLS FIRST, r.create_date NULLS FIRST'
+    ), {"n": num_quittance.strip()}).mappings().all()
     start = q["echeance"].date() if q["echeance"] else None
     end = None
     if start and police and police["duree"] and police["unite"] in ("A", "M", "J"):
@@ -311,5 +318,7 @@ def receipt_print(num_quittance: str, db: Session = Depends(get_db)) -> dict[str
         },
         "reglements": [{"date": row["date"].isoformat() if row["date"] else None, "mode": row["mode"] or "", "piece": row["piece"] or "",
                         "banque": row["banque"] or "", "montant": plain(row["montant"])} for row in payments],
+        "pieces": [{"date": row["date"].isoformat() if row["date"] else None, "mode": row["mode"] or "", "piece": row["piece"] or ""}
+                   for row in pieces],
         "date_reglement": q["Date_Reglement"].date().isoformat() if q["Date_Reglement"] else None,
     }
