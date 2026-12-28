@@ -843,7 +843,6 @@ CREATE TABLE IF NOT EXISTS dbo."TFeuilleCaisseAjust" (
     PRIMARY KEY (code_compagnie, jour)
 )
 """
-MAX_ADJUSTMENT = 1.0  # dinars, up or down
 
 
 def _adjustment(db: Session, compagnie: int, jour: date) -> dict[str, Any] | None:
@@ -878,11 +877,8 @@ class AdjustmentIn(BaseModel):
 
 @router.put("/feuille/ajustement")
 def save_cash_adjustment(payload: AdjustmentIn, user: dict[str, Any] = Depends(require_current_user), db: Session = Depends(get_db)) -> dict[str, Any]:
-    """Keeps the solde and montant à déclarer of the feuille, each within one dinar of the computed value; a remarque is
-    required when one of them differs. Back to the computed values: the adjustment is removed."""
-    for label, value, computed in (("solde", payload.solde, payload.solde_calcule), ("montant à déclarer", payload.a_declarer, payload.a_declarer_calcule)):
-        if abs(round(value - computed, 3)) > MAX_ADJUSTMENT:
-            raise HTTPException(status_code=422, detail=f"Le {label} ne peut pas s'écarter de plus de 1,000 DT du montant calculé ({computed:.3f}).")
+    """Keeps the solde and montant à déclarer of the feuille as modified by the user (no limit around the computed
+    values); a remarque is required when one of them differs. Back to the computed values: the adjustment is removed."""
     remarque = (payload.remarque or "").strip()
     changed = abs(payload.solde - payload.solde_calcule) > 0.0005 or abs(payload.a_declarer - payload.a_declarer_calcule) > 0.0005
     if changed and not remarque:
