@@ -18,6 +18,7 @@ encaissement still to declare (or the ones chosen in the journal d'encaissement)
 still to comptabiliser (dbo."TDepenseValide": counted in that day's feuille); dbo."TFeuilleCaisseValide" keeps the
 validated feuilles (one per company and day).
 """
+import json
 from datetime import date, timedelta
 from typing import Any
 
@@ -1698,6 +1699,51 @@ def validate_cash_sheet(payload: ValiderFeuille, user: dict[str, Any] = Depends(
         db.rollback()
         raise _fail(exc) from exc
     return {"validation": validation, "retirees": len(withdrawn)}
+
+
+# the validations taken back by the administrator: what was validated, by whom it was taken back and when
+UNVALIDATED_DDL = """
+CREATE TABLE IF NOT EXISTS dbo."TFeuilleCaisseDevalide" (
+    id serial PRIMARY KEY,
+    code_compagnie integer NOT NULL,
+    jour date NOT NULL,
+    validation jsonb NOT NULL,
+    utilisateur varchar(50),
+    date_saisie timestamp NOT NULL DEFAULT now()
+)
+"""
+
+
+class DevaliderFeuille(BaseModel):
+    compagnie: int
+    jour: date
+
+
+@router.post("/feuille/devalider")
+def unvalidate_cash_sheet(payload: DevaliderFeuille, user: dict[str, Any] = Depends(require_current_user), db: Session = Depends(get_db)) -> dict[str, Any]:
+    """The administrator takes back the validation of the feuille de caisse of the company on the day, so it can be
+    validated again (another account, cheques or virement). Only the validation is removed (kept in
+    dbo."TFeuilleCaisseDevalide"): the encaissements and dépenses declared stay declared (their ticks in the journals)."""
+    if not is_admin(user):
+        raise HTTPException(status_code=403, detail="Seul l'administrateur peut annuler la validation d'une feuille de caisse.")
+    _ensure_validated(db)
+    name = str(user.get("sub", ""))[:50]
+    try:
+        db.execute(text("SELECT pg_advisory_xact_lock(hashtext('feuille:' || :c || ':' || :j))"), {"c": str(payload.compagnie), "j": payload.jour.isoformat()})
+        found = _cash_validation(db, payload.compagnie, payload.jour)
+        if not found:
+            raise HTTPException(status_code=404, detail="Cette feuille de caisse n'est pas validée.")
+        db.execute(text(UNVALIDATED_DDL))
+        db.execute(text(
+            'INSERT INTO dbo."TFeuilleCaisseDevalide" (code_compagnie, jour, validation, utilisateur, date_saisie) '
+            "VALUES (:c, :j, CAST(:v AS jsonb), :u, now() AT TIME ZONE 'Africa/Tunis')"),
+            {"c": payload.compagnie, "j": payload.jour, "v": json.dumps(found, default=str), "u": name})
+        db.execute(text('DELETE FROM dbo."TFeuilleCaisseValide" WHERE code_compagnie = :c AND jour = :j'), {"c": payload.compagnie, "j": payload.jour})
+        db.commit()
+    except SQLAlchemyError as exc:
+        db.rollback()
+        raise _fail(exc) from exc
+    return {"validation": None}
 
 
 # ---------------------------------------------------------------------------------------------
