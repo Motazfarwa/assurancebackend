@@ -87,6 +87,28 @@ def rib_display(rib: str) -> str:
     return " ".join(digits[index:index + 4] for index in range(0, len(digits), 4))
 
 
+def _rib_key(first: str) -> str:
+    """The key of a Tunisian RIB (its last 2 digits), from its 18 first digits."""
+    return str(97 - int(first) * 100 % 97).zfill(2)
+
+
+def complete_rib(rib: str, label: str) -> str:
+    """The whole RIB (20 digits) of an Attijari account of Gestion des banques, where they are kept without the code of
+    the bank (04) and sometimes without the key: 076 161 00949921 46 -> 04076161009499214664, as completeRib of
+    virement.js (the RIB of the agency's letters: 04076161009424923237 for 076 161 00942492 32). Another bank, or one
+    that cannot be completed for sure: as kept."""
+    digits = re.sub(r"\D", "", rib or "")
+    if len(digits) == 20 and _rib_key(digits[:18]) == digits[18:]:
+        return rib
+    if "ATTIJ" not in (label or "").upper() or re.search(r"[^\d\s-]", rib or ""):
+        return rib
+    if len(digits) == 16 and digits.startswith("076161"):
+        return f"04{digits}{_rib_key('04' + digits)}"
+    whole = next((start + digits for start in ("04", "040", "04076")
+                  if len(start + digits) == 20 and _rib_key((start + digits)[:18]) == (start + digits)[18:]), "")
+    return whole or rib
+
+
 def _wrap(value: str, width: float, size: float, bold: bool = False) -> list[str]:
     """The text on as many lines as it needs within the width, never cut: a word longer than the width is split."""
     lines: list[str] = []
@@ -205,7 +227,7 @@ def company_rib(db: Session, rows: list[dict[str, Any]]) -> dict[str, str]:
         'WHERE "Code_Compagnie" = :c AND COALESCE("Archive", FALSE) = FALSE AND COALESCE(NULLIF(TRIM("Type_Dep"), \'\'), \'T\') = \'T\' '
         "AND COALESCE(TRIM(num_compte_b), '') <> '' ORDER BY code_banque LIMIT 1"), {"c": company}).mappings().first()
     row = row or {}
-    rib = row.get("rib") or ""
+    rib = complete_rib(row.get("rib") or "", row.get("label") or "")
     if not rib:
         return {"rib": "", "beneficiaire": "", "banque": ""}
     return {"rib": rib, "beneficiaire": row.get("beneficiaire") or DEFAULT_BENEFICIAIRE, "banque": row.get("banque") or bank_name(rib, row.get("label") or "")}
