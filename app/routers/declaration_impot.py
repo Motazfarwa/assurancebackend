@@ -48,7 +48,10 @@ RS_DDL = """ALTER TABLE dbo."TDeclarationImpot"
     ADD COLUMN IF NOT EXISTS rs_loyer_hammamet numeric(14, 3) NOT NULL DEFAULT 0,
     ADD COLUMN IF NOT EXISTS rs_service_objet varchar(100),
     ADD COLUMN IF NOT EXISTS rs_service numeric(14, 3) NOT NULL DEFAULT 0,
-    ADD COLUMN IF NOT EXISTS rs_placement numeric(14, 3) NOT NULL DEFAULT 0"""
+    ADD COLUMN IF NOT EXISTS rs_placement numeric(14, 3) NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS rs_exclus jsonb"""
+# the articles whose case is unchecked: their montant is kept but not declared (not added to the IRPP)
+RS_KEYS = ("rs_loyer_tunis", "rs_loyer_hammamet", "rs_placement", "rs_service")
 
 
 def _fail(exc: SQLAlchemyError) -> HTTPException:
@@ -195,6 +198,7 @@ class DeclarationIn(BaseModel):
     rs_service_objet: str | None = Field(default=None, max_length=100)
     rs_service: float = Field(default=0, ge=0)
     rs_placement: float = Field(default=0, ge=0)
+    rs_exclus: list[str] = Field(default_factory=list, max_length=4)
     # the chiffre d'affaires lines as corrected by the user; null: the feuilles de caisse of the month
     lignes: list[Ligne] | None = Field(default=None, max_length=500)
 
@@ -210,6 +214,7 @@ def save_declaration(payload: DeclarationIn, user: dict[str, Any] = Depends(requ
         # a service without its objet is not declared
         "so": (payload.rs_service_objet or "").strip() or None,
         "rv": round(payload.rs_service, 3) if (payload.rs_service_objet or "").strip() else 0,
+        "x": json.dumps(sorted({key for key in payload.rs_exclus if key in RS_KEYS})),
         "l": None if payload.lignes is None else json.dumps([{"libelle": line.libelle.strip(), "montant": round(line.montant, 3)} for line in payload.lignes]),
     }
     try:
@@ -217,12 +222,12 @@ def save_declaration(payload: DeclarationIn, user: dict[str, Any] = Depends(requ
         db.execute(text(RS_DDL))
         db.execute(text(
             'INSERT INTO dbo."TDeclarationImpot" (mois, declarant, matricule_fiscal, adresse, salaire_brut, salaire_imposable, irpp, css, '
-            'rs_loyer_tunis, rs_loyer_hammamet, rs_service_objet, rs_service, rs_placement, lignes, update_user, update_date) '
-            "VALUES (:m, :d, :mf, :a, :sb, :si, :i, :c, :lt, :lh, :so, :rv, :rp, CAST(:l AS jsonb), :u, now() AT TIME ZONE 'Africa/Tunis') "
+            'rs_loyer_tunis, rs_loyer_hammamet, rs_service_objet, rs_service, rs_placement, rs_exclus, lignes, update_user, update_date) '
+            "VALUES (:m, :d, :mf, :a, :sb, :si, :i, :c, :lt, :lh, :so, :rv, :rp, CAST(:x AS jsonb), CAST(:l AS jsonb), :u, now() AT TIME ZONE 'Africa/Tunis') "
             "ON CONFLICT (mois) DO UPDATE SET declarant = EXCLUDED.declarant, matricule_fiscal = EXCLUDED.matricule_fiscal, adresse = EXCLUDED.adresse, "
             "salaire_brut = EXCLUDED.salaire_brut, salaire_imposable = EXCLUDED.salaire_imposable, irpp = EXCLUDED.irpp, css = EXCLUDED.css, "
             "rs_loyer_tunis = EXCLUDED.rs_loyer_tunis, rs_loyer_hammamet = EXCLUDED.rs_loyer_hammamet, rs_service_objet = EXCLUDED.rs_service_objet, "
-            "rs_service = EXCLUDED.rs_service, rs_placement = EXCLUDED.rs_placement, "
+            "rs_service = EXCLUDED.rs_service, rs_placement = EXCLUDED.rs_placement, rs_exclus = EXCLUDED.rs_exclus, "
             "lignes = EXCLUDED.lignes, update_user = EXCLUDED.update_user, update_date = EXCLUDED.update_date"), values)
         db.commit()
     except SQLAlchemyError as exc:

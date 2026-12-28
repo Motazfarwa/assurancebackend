@@ -7,6 +7,7 @@ from sqlalchemy.exc import NoSuchTableError, OperationalError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.agences import HAMMAMET_VILLE_SQL, clients_restricted_to
+from app.quittance_a_payer import amounts_of
 from app.routers.clients import ensure_contact_columns
 from app.auth import require_current_user
 from app.config import settings
@@ -405,6 +406,10 @@ def unpaid_statement(
     except SQLAlchemyError as exc:
         raise HTTPException(status_code=503, detail="Impossible de calculer l’état des impayés.") from exc
     items = [serialize(row) for row in rows]
+    # the « Montant à payer » of the quittances that have one: only the mémoire de règlement uses it (for_memoire)
+    due = amounts_of(db, [str(item.get("num_quittance") or "") for item in items])
+    for item in items:
+        item["montant_a_payer"] = due.get(str(item.get("num_quittance") or "").strip())
     return {"items": items, "count": len(items), "limit": limit}
 
 

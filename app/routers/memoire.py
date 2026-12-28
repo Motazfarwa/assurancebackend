@@ -33,6 +33,7 @@ from app.pdf_simple import PAGE_H, PAGE_W, Pdf, text_width as pdf_width
 from app.routers.banques import ensure_proprietaire_columns
 from app.routers.clients import ensure_contact_columns
 from app.routers.impayes import unpaid_statement
+from app.quittance_a_payer import for_memoire
 
 router = APIRouter(prefix="/api/impayes-agence/memoire", tags=["Mémoire de règlement"], dependencies=[Depends(require_current_user)])
 logger = logging.getLogger(__name__)
@@ -70,8 +71,9 @@ def _rows(db: Session, code: str, piece: str, date_debut: date | None, date_fin:
     body = unpaid_statement(code_client=code, nom_client="", piece=piece, date_debut=date_debut, date_fin=date_fin, type_client="",
                             code_compagnie=code_compagnie, mise_en_demeure=False, limit=5000, tc=tc or "", debitee="", automobile=automobile or "",
                             user={}, db=db)  # the client's agency is checked by _client_of_user before
-    # every compagnie of the client: the mémoire holds all its unpaid quittances (its total is the état's)
-    return body["items"]
+    # every compagnie of the client: the mémoire holds all its unpaid quittances (its total is the état's); a quittance
+    # with a « Montant à payer » is asked for that amount
+    return for_memoire(body["items"])
 
 
 def rib_display(rib: str) -> str:

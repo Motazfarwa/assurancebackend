@@ -15,6 +15,7 @@ from app.config import settings
 from app.database import get_db
 from app.police_schemas import DommagesGarantie, MillimeAmounts
 from app.routers.access import is_admin
+from app.quittance_a_payer import set_amount
 
 
 router = APIRouter(prefix="/api", tags=["Modification polices et quittances"], dependencies=[Depends(require_current_user)])
@@ -89,6 +90,8 @@ class QuittanceUpdate(MillimeAmounts):
     re: bool | None = None
     avenant: bool | None = None
     infoquittance: str | None = Field(default=None, max_length=200)  # Informations supplémentaires
+    # the amount asked on the mémoire de règlement instead of the solde (dbo."TQuittanceAPayer"); null: the solde again
+    montant_a_payer: float | None = None
 
 
 # API field -> actual column name where the column is mixed-case.
@@ -175,6 +178,12 @@ def update_police(num_int: str, payload: PoliceUpdate, user: dict[str, Any] = De
 @router.put("/quittances/{num_quittance}")
 def update_quittance(num_quittance: str, payload: QuittanceUpdate, user: dict[str, Any] = Depends(require_current_user), db: Session = Depends(get_db)) -> dict[str, str]:
     values = payload.model_dump(exclude_unset=True)
+    # « Montant à payer »: kept apart (not a column of TQuittance), set by every user who sends the mémoires
+    has_due = "montant_a_payer" in values
+    due = values.pop("montant_a_payer", None)
+    if has_due and not values:
+        set_amount(db, num_quittance, due, user)
+        return {"num_quittance": num_quittance}
     for key, label in (("prime_total", "La prime totale"), ("montant_quittance", "Le montant de la quittance")):
         if key in values and (values[key] is None or values[key] < 0):
             raise HTTPException(status_code=422, detail=f"{label} est obligatoire et ne peut pas être négatif(ve).")
@@ -214,6 +223,8 @@ def update_quittance(num_quittance: str, payload: QuittanceUpdate, user: dict[st
                 raise HTTPException(status_code=422, detail=f"{paid:.3f} DT sont déjà réglés sur cette quittance : le montant ne peut pas être inférieur.")
             values["solde_quittance"] = solde
     _update_row(db, "TQuittance", "num_quittance", num_quittance, values, QUITTANCE_COLUMNS)
+    if has_due:  # after the montant: checked against the solde it leaves
+        set_amount(db, num_quittance, due, user)
     return {"num_quittance": num_quittance}
 
 

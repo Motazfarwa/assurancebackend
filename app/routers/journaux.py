@@ -997,11 +997,11 @@ FINANCIAL_SQL = {
 SELECT 'R' AS ope, r.date_reg_cli::date AS date_op, r.num_reg_cli AS numero, d."Num_Recu" AS ligne,
        TRIM(r.code_client) AS code_client, TRIM(c.nom_client) AS nom_client, TRIM(q.num_int) AS num_police, q.echeance,
        -- T12/2026, C11/2026: the terme or the comptant of which month (a comptant not validated yet has no period: C)
-       -- a quittance the app saved without T/C is a comptant one (it showed nothing); a comptant not validated: "C (non validée)"
+       -- a quittance the app saved without T/C is a comptant one (it showed nothing); a comptant not validated: just "C"
+       -- (user decision 28/12/2026: no « (non validée) », the column stays narrow)
        CASE WHEN q.num_quittance IS NULL THEN NULL ELSE
          COALESCE(NULLIF(TRIM(q.tc), ''), CASE WHEN UPPER(COALESCE(TRIM(q.type_quittance), '')) <> 'R' THEN 'C' ELSE '' END)
-         || COALESCE(NULLIF(TRIM(q."Periode"), ''),
-                     CASE WHEN COALESCE(NULLIF(TRIM(q.tc), ''), 'C') = 'C' AND UPPER(COALESCE(TRIM(q.type_quittance), '')) <> 'R' THEN ' (non validée)' ELSE '' END)
+         || COALESCE(NULLIF(TRIM(q."Periode"), ''), '')
        END AS tc,
        q.montant_quittance AS prime, d."Montant" AS reglement,
        CASE WHEN ROW_NUMBER() OVER (PARTITION BY r.num_reg_cli ORDER BY d."Num_Recu") = 1 THEN r.mont_reg_cli END AS total,
@@ -1394,18 +1394,23 @@ WHERE p.mois_echeance BETWEEN 1 AND 12
   AND UPPER(TRIM(k.nom_compagnie)) <> ALL(:excluded)
   AND (p.mois_echeance = :mois
        OR (p.unite = 'M' AND p.duree BETWEEN 1 AND 11 AND MOD(:mois - p.mois_echeance + 12, p.duree) = 0))
+  -- the agency of the client (Tunis / Hammamet): the one it is rattaché to, else by its ville, as the other états
+  AND (CAST(:agence AS text) IS NULL OR __AGENCE_SQL__ = CAST(:agence AS text))
 ORDER BY p.num_police
-"""
+""".replace("__AGENCE_SQL__", AGENCE_CLIENT_SQL)
 
 
 @router.get("/terme")
 def term_statement(
     mois: int = Query(..., ge=1, le=12),
     code_compagnie: int | None = None,
+    agence: str = Query("tous", pattern="^(tous|tunis|hammamet)$"),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     try:
-        rows = db.execute(text(TERM_SQL), {"mois": mois, "compagnie": code_compagnie, "excluded": RETURN_EXCLUDED}).mappings().all()
+        ensure_contact_columns(db)  # agence_rattachement, read by the agency filter
+        rows = db.execute(text(TERM_SQL), {"mois": mois, "compagnie": code_compagnie, "excluded": RETURN_EXCLUDED,
+                                           "agence": None if agence == "tous" else agence, "ville_hammamet": HAMMAMET_VILLE_SQL}).mappings().all()
     except SQLAlchemyError as exc:
         raise _fail(exc) from exc
     items = [{**_plain(row), "temporaire": row["expiration"] is not None} for row in rows]

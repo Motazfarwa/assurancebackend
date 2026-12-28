@@ -11,6 +11,7 @@ from app.auth import require_current_user
 from app.database import get_db
 from app.routers.client_records import serialize, with_display_primes
 from app.routers.flotte import ACTIVE_SQL
+from app.quittance_a_payer import amounts_of
 
 
 router = APIRouter(prefix="/api/records", tags=["Recherche polices et quittances"], dependencies=[Depends(require_current_user)])
@@ -177,8 +178,10 @@ def search_receipts(
             if isinstance(value, float):
                 item[key] = round(value, 3)
     sheets = _cash_sheets(db, [str(row["num_quittance"] or "").strip() for row in rows])
+    due = amounts_of(db, [str(row["num_quittance"] or "") for row in rows])  # « Montant à payer » (mémoire de règlement)
     for item in items:
         item["feuille_caisse"] = sheets.get(str(item.get("num_quittance") or "").strip(), "")
+        item["montant_a_payer"] = due.get(str(item.get("num_quittance") or "").strip())
     return {"items": items, "total": len(items)}
 
 
