@@ -234,6 +234,23 @@ def _add_duration(start: date, unit: str, count: int) -> date:
     return date(year, month, 28)
 
 
+def _client_address(client: Any) -> str:
+    """The client's address printed on the quittance: that of its « Adresse de correspondance » (Correspondant B: Bureau,
+    else Domicile) with its ville; that one only a placeholder (« . », « S », « 0 »: no two letters), the other one. A
+    Domicile of « . » no longer hides a real Bureau address (5 RUE EL HOUDAIBIAH TUNIS). None: empty."""
+    if not client:
+        return ""
+    real = lambda part: bool(part and re.search(r"[^\W\d_].*[^\W\d_]", part.strip()))  # noqa: E731
+    home = (client["adresse"], client["ville"])
+    office = (client["adresse_b"], client["ville_b"])
+    sides = (office, home) if client["correspondant"] == "B" else (home, office)
+    for adresse, ville in sides:
+        if real(adresse):
+            return " ".join(part.strip() for part in (adresse, ville) if real(part))
+    # no real address at all: the ville alone, as before
+    return next((ville.strip() for _, ville in sides if real(ville)), "")
+
+
 @router.get("/receipts/{num_quittance}/impression")
 def receipt_print(num_quittance: str, db: Session = Depends(get_db)) -> dict[str, Any]:
     q = db.execute(text('SELECT * FROM dbo."TQuittance" WHERE TRIM(num_quittance) = :n LIMIT 1'), {"n": num_quittance.strip()}).mappings().first()
@@ -250,8 +267,8 @@ def receipt_print(num_quittance: str, db: Session = Depends(get_db)) -> dict[str
     client = db.execute(text(
         'SELECT TRIM(code_client) AS code_client, TRIM(nom_client) AS nom_client, TRIM("Type_Client") AS type_client, '
         'TRIM("Nom") AS nom, TRIM("Prenom") AS prenom, '
-        "COALESCE(NULLIF(TRIM(adresse), ''), NULLIF(TRIM(adresse_b), '')) AS adresse, "
-        """COALESCE(NULLIF(TRIM(ville), ''), NULLIF(TRIM(ville_b), '')) AS ville FROM dbo."TClient" WHERE TRIM(code_client) = :c LIMIT 1"""
+        'TRIM(adresse) AS adresse, TRIM(ville) AS ville, TRIM(adresse_b) AS adresse_b, TRIM(ville_b) AS ville_b, '
+        """UPPER(TRIM("Correspondant")) AS correspondant FROM dbo."TClient" WHERE TRIM(code_client) = :c LIMIT 1"""
     ), {"c": str(q["code_client"] or "").strip()}).mappings().first()
     payments = db.execute(text(
         'SELECT r.date_reg_cli::date AS date, UPPER(TRIM(r.type_reg_cli)) AS mode, TRIM(r.num_piece) AS piece, TRIM(r.code_banque) AS banque, d."Montant" AS montant '
@@ -284,8 +301,7 @@ def receipt_print(num_quittance: str, db: Session = Depends(get_db)) -> dict[str
             # a particulier: its Nom and Prénom as on its file (an empty Prénom: the whole name is in Nom)
             "nom": _meaningful(client["nom"]) if client else "", "prenom": _meaningful(client["prenom"]) if client else "",
             # a placeholder (« S », « . », « 0 »: no two letters) is not printed
-            "adresse": " ".join(part.strip() for part in ((client["adresse"] if client else ""), (client["ville"] if client else ""))
-                                if part and re.search(r"[^\W\d_].*[^\W\d_]", part.strip())),
+            "adresse": _client_address(client),
         },
         "montants": {
             "prime_nette": plain(q["prime_net"]), "accessoires": plain(q["frais_quit"]),
