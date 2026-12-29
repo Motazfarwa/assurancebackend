@@ -148,6 +148,7 @@ SELECT TRIM(q.num_quittance) AS num_quittance, TRIM(q.tc) AS tc, q.echeance, p.n
        TRIM(q.code_client) AS code_client,
        (SELECT TRIM(c.nom_client) FROM dbo."TClient" c WHERE TRIM(c.code_client) = TRIM(q.code_client) LIMIT 1) AS assure,
        COALESCE(q.prime_net, 0) AS prime_net, COALESCE(q.frais_quit, 0) AS frais_quit, COALESCE(q.montant_quittance, 0) AS montant_quittance,
+       COALESCE(q.prime_total, q.montant_quittance, 0) AS prime_total,
        COALESCE(q.solde_quittance, 0) AS solde_quittance, COALESCE(q.commission, 0) AS commission, COALESCE(q.timbre, 0) AS timbre,
        COALESCE(q.cout_attestation, 0) AS frais, q."Comptabiliser" = 'O' AND q."Date_Comptabiliser" >= :done_from AND q."Date_Comptabiliser" < :next_day AS declared_today,
        COALESCE(r.declared_on, q."Date_Comptabiliser") AS date_comptabilise,
@@ -433,8 +434,7 @@ def tick_receipts(payload: ChoixJournal, user: dict[str, Any] = Depends(require_
     (TJournalChoix) like the other choices."""
     jour = payload.date
     _ensure_validated(db)
-    if not _is_period_end(jour) and not _declared_on(db, "encaissement", jour):
-        raise HTTPException(status_code=422, detail="Un journal est daté du 15, du 30 ou du dernier jour du mois.")
+    # any day: a quittance can be declared on whatever date the journal is listed for (not only the 15th / end of month)
     name = str(user.get("sub", ""))[:50]
     wanted = {item.num_quittance.strip(): item.coche for item in payload.items if item.num_quittance.strip()}
     declared, withdrawn = [], []
