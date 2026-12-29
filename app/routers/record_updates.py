@@ -261,11 +261,21 @@ class QuittanceCreate(MillimeAmounts):
     re: bool = False
     avenant: bool = False
     infoquittance: str | None = Field(default=None, max_length=200)  # Informations supplémentaires
+    # « Montant à payer »: asked of the client on the mémoire de règlement instead of the solde (kept apart, TQuittanceAPayer)
+    montant_a_payer: float | None = None
 
 
 @router.post("/quittances", status_code=201)
-def create_quittance(payload: QuittanceCreate, db: Session = Depends(get_db)) -> dict[str, str]:
+def create_quittance(payload: QuittanceCreate, user: dict[str, Any] = Depends(require_current_user), db: Session = Depends(get_db)) -> dict[str, str]:
     """Enters a receipt for an existing policy of the client (the policy / receipt creation flow is separate)."""
+    due = payload.montant_a_payer
+    if due is not None and round(due, 3) != 0:
+        # checked before the quittance is stored: a refused montant à payer stores nothing
+        if due < 0:
+            raise HTTPException(status_code=422, detail="Le montant à payer ne peut pas être négatif.")
+        solde = payload.solde_quittance if payload.solde_quittance is not None else payload.montant_quittance
+        if solde is not None and round(due, 3) > round(solde, 3):
+            raise HTTPException(status_code=422, detail=f"Le montant à payer ({due:.3f}) ne peut pas dépasser le solde de la quittance ({solde:.3f}).")
     policy = db.execute(
         text('SELECT TRIM(code_client) AS code_client, TRIM(code_branche) AS code_branche FROM dbo."TPolice" WHERE TRIM(num_int) = :n'),
         {"n": payload.num_int.strip()},
@@ -314,6 +324,8 @@ def create_quittance(payload: QuittanceCreate, db: Session = Depends(get_db)) ->
     except SQLAlchemyError as exc:
         db.rollback()
         raise HTTPException(status_code=503, detail=f"Enregistrement impossible : {str(getattr(exc, 'orig', exc))[:250]}") from exc
+    if due is not None and round(due, 3) != 0:
+        set_amount(db, number, due, user)
     return {"num_quittance": number}
 
 
