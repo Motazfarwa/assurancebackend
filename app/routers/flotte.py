@@ -284,6 +284,28 @@ def check_plate(plate: str, exclude: str = "", db: Session = Depends(get_db)) ->
     return {"flotte": in_fleet, "police": on_policy}
 
 
+@router.get("")
+def list_fleets(code_client: str = "", db: Session = Depends(get_db)) -> dict[str, Any]:
+    """The polices flotte (flotte 'O', or with vehicles in TPoliceFlotte), those of a client when given: their number,
+    souscripteur, compagnie, état, dates and vehicles (in the fleet / in all), the most recent first."""
+    try:
+        rows = db.execute(text(
+            'SELECT TRIM(p.num_int) AS num_int, TRIM(p.num_police) AS num_police, TRIM(p.code_client) AS code_client, '
+            'TRIM(c.nom_client) AS nom_client, TRIM(k.nom_compagnie) AS nom_compagnie, UPPER(TRIM(p.etat)) AS etat, p.effet, p.expiration, '
+            f'(SELECT COUNT(*) FROM dbo."TPoliceFlotte" f WHERE TRIM(f.num_int) = TRIM(p.num_int) AND {ACTIVE_SQL}) AS vehicules_actifs, '
+            '(SELECT COUNT(*) FROM dbo."TPoliceFlotte" f WHERE TRIM(f.num_int) = TRIM(p.num_int)) AS vehicules '
+            'FROM dbo."TPolice" p LEFT JOIN dbo."TClient" c ON TRIM(c.code_client) = TRIM(p.code_client) '
+            'LEFT JOIN dbo."TCompagnie" k ON k.code_compagnie = p.code_compagnie '
+            'WHERE (p.flotte = \'O\' OR EXISTS (SELECT 1 FROM dbo."TPoliceFlotte" f WHERE TRIM(f.num_int) = TRIM(p.num_int))) '
+            "AND (:client = '' OR TRIM(p.code_client) = :client) "
+            'ORDER BY p.effet DESC NULLS LAST, TRIM(p.num_police) LIMIT 500'
+        ), {"client": code_client.strip()}).mappings().all()
+    except SQLAlchemyError as exc:
+        raise _fail(exc) from exc
+    return {"items": [{**row, "effet": row["effet"].isoformat() if row["effet"] else None,
+                       "expiration": row["expiration"].isoformat() if row["expiration"] else None} for row in rows]}
+
+
 @router.get("/{num_int}")
 def fleet(num_int: str, db: Session = Depends(get_db)) -> dict[str, Any]:
     """The fleet contract, all its vehicles (in the fleet or gone) with their claims count, its avenants, and the
