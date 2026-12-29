@@ -190,9 +190,14 @@ def create_police_with_quittance(
 
                 policy_number = f"{prefix}{last_policy + 1:05d}"
 
-            validate_policy_number(
-                policy_number, p.code_branche, branch_length(conn, p.code_compagnie)
-            )
+            if p.flotte:
+                # a police flotte: its N° is free (typed by the user, or prefix + year + counter), 15 characters at most
+                if len(policy_number) > 15:
+                    raise HTTPException(status_code=422, detail="Le numéro de police contient 15 caractères au maximum.")
+            else:
+                validate_policy_number(
+                    policy_number, p.code_branche, branch_length(conn, p.code_compagnie)
+                )
             if len(p.code_branche) > 3:
                 conn.execute(text(BRANCHE_WIDTH_DDL))
 
