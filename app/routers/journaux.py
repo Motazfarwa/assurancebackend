@@ -845,10 +845,20 @@ CREATE TABLE IF NOT EXISTS dbo."TFeuilleCaisseAjust" (
     PRIMARY KEY (code_compagnie, jour)
 )
 """
+# the RS / commissions may be modified as well (null on the older adjustments: the computed RS)
+ADJUSTMENT_RS_DDL = (
+    'ALTER TABLE dbo."TFeuilleCaisseAjust" ADD COLUMN IF NOT EXISTS rs_calcule numeric(14, 3), '
+    "ADD COLUMN IF NOT EXISTS rs numeric(14, 3)"
+)
+
+
+def _adjustment_table(db: Session) -> None:
+    db.execute(text(ADJUSTMENT_DDL))
+    db.execute(text(ADJUSTMENT_RS_DDL))
 
 
 def _adjustment(db: Session, compagnie: int, jour: date) -> dict[str, Any] | None:
-    db.execute(text(ADJUSTMENT_DDL))
+    _adjustment_table(db)
     row = db.execute(
         text('SELECT * FROM dbo."TFeuilleCaisseAjust" WHERE code_compagnie = :c AND jour = :j'), {"c": compagnie, "j": jour},
     ).mappings().first()
@@ -874,29 +884,35 @@ class AdjustmentIn(BaseModel):
     solde: float
     a_declarer_calcule: float
     a_declarer: float
+    rs_calcule: float | None = None
+    rs: float | None = None
     remarque: str | None = Field(default=None, max_length=200)
 
 
 @router.put("/feuille/ajustement")
 def save_cash_adjustment(payload: AdjustmentIn, user: dict[str, Any] = Depends(require_current_user), db: Session = Depends(get_db)) -> dict[str, Any]:
-    """Keeps the solde and montant à déclarer of the feuille as modified by the user (no limit around the computed
+    """Keeps the solde, montant à déclarer and RS / commissions of the feuille as modified by the user (no limit around the computed
     values); a remarque is required when one of them differs. Back to the computed values: the adjustment is removed."""
     remarque = (payload.remarque or "").strip()
-    changed = abs(payload.solde - payload.solde_calcule) > 0.0005 or abs(payload.a_declarer - payload.a_declarer_calcule) > 0.0005
+    rs_calcule = payload.rs_calcule
+    rs = payload.rs if payload.rs is not None else rs_calcule
+    changed = (abs(payload.solde - payload.solde_calcule) > 0.0005 or abs(payload.a_declarer - payload.a_declarer_calcule) > 0.0005
+               or (rs_calcule is not None and rs is not None and abs(rs - rs_calcule) > 0.0005))
     if changed and not remarque:
         raise HTTPException(status_code=422, detail="Indiquez une remarque pour expliquer la modification.")
     key = {"c": payload.compagnie, "j": payload.jour}
     try:
-        db.execute(text(ADJUSTMENT_DDL))
+        _adjustment_table(db)
         db.execute(text('DELETE FROM dbo."TFeuilleCaisseAjust" WHERE code_compagnie = :c AND jour = :j'), key)
         if changed:
             db.execute(
                 text(
                     'INSERT INTO dbo."TFeuilleCaisseAjust" (code_compagnie, jour, solde_calcule, solde, a_declarer_calcule, a_declarer, '
-                    'remarque, update_user) VALUES (:c, :j, :sc, :s, :ac, :a, :r, :u)'
+                    'rs_calcule, rs, remarque, update_user) VALUES (:c, :j, :sc, :s, :ac, :a, :rc, :rs, :r, :u)'
                 ),
                 {**key, "sc": round(payload.solde_calcule, 3), "s": round(payload.solde, 3), "ac": round(payload.a_declarer_calcule, 3),
-                 "a": round(payload.a_declarer, 3), "r": remarque, "u": str(user.get("sub", ""))[:50]},
+                 "a": round(payload.a_declarer, 3), "rc": None if rs_calcule is None else round(rs_calcule, 3),
+                 "rs": None if rs is None else round(rs, 3), "r": remarque, "u": str(user.get("sub", ""))[:50]},
             )
         found = _adjustment(db, payload.compagnie, payload.jour)
         db.commit()
