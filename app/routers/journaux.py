@@ -259,7 +259,8 @@ def _period_start(day: date) -> date:
 
 
 def _is_period_end(day: date) -> bool:
-    return day.day == 15 or (day + timedelta(days=1)).day == 1
+    """A journal day: the 15th, the 30th (also in a month of 31 days) or the last day of the month (28, 29, 30, 31)."""
+    return day.day in (15, 30) or (day + timedelta(days=1)).day == 1
 
 
 def _pending_start(day: date) -> date:
@@ -433,7 +434,7 @@ def tick_receipts(payload: ChoixJournal, user: dict[str, Any] = Depends(require_
     jour = payload.date
     _ensure_validated(db)
     if not _is_period_end(jour) and not _declared_on(db, "encaissement", jour):
-        raise HTTPException(status_code=422, detail="Un journal est daté du 15 ou du dernier jour du mois.")
+        raise HTTPException(status_code=422, detail="Un journal est daté du 15, du 30 ou du dernier jour du mois.")
     name = str(user.get("sub", ""))[:50]
     wanted = {item.num_quittance.strip(): item.coche for item in payload.items if item.num_quittance.strip()}
     declared, withdrawn = [], []
@@ -2040,7 +2041,7 @@ def validate_journal(payload: ValiderJournal, user: dict[str, Any] = Depends(req
     jour, compagnie = payload.jour, payload.compagnie
     _ensure_journal_validated(db)
     if not _is_period_end(jour) and not _declared_on(db, payload.type, jour):
-        raise HTTPException(status_code=422, detail="Un journal est daté du 15 ou du dernier jour du mois.")
+        raise HTTPException(status_code=422, detail="Un journal est daté du 15, du 30 ou du dernier jour du mois.")
     name = str(user.get("sub", ""))[:50]
     kind = "E" if payload.type == "encaissement" else "D"
     withdrawn: list[str] = []
