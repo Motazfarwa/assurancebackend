@@ -172,17 +172,22 @@ ORDER BY q.echeance, TRIM(q.num_quittance)
 
 
 def _receipt(row: Any) -> dict[str, Any]:
-    """One journal line: declared on the date (comptabilise) or to declare, for its balance (S) or its new acomptes (A)."""
+    """One journal line: declared on the date (comptabilise) or to declare, for its balance (S) or its new acomptes (A).
+    The amount is that of the client settlement lines (RDetRegCli) declared that day / still to declare, as the legacy JEQ
+    (PS_Feuille_de_caisse_NonValider) and the feuille de caisse: not the montant of the quittance less what was declared
+    before, which is more when a payment of the quittance was declared on another day or is missing (JEQ GAT 30/12/2026).
+    Without any such line, the montant less what was declared before."""
     item = _plain(row)
     paid = item["solde_quittance"] <= EPS
+    rest = item["montant_quittance"] - item["declared_before"]
     if item.pop("declared_today"):
-        done, kind, amount = True, "S", item["montant_quittance"] - item["declared_before"]
+        done, kind, amount = True, "S", item["at_day"] if item["at_day"] > EPS else rest
     elif item["at_day"] > EPS:
         done, kind, amount = True, "A", item["at_day"]
     elif not paid and item["pending"] > EPS:
         done, kind, amount = False, "A", item["pending"]
     else:
-        done, kind, amount = False, "S", item["montant_quittance"] - item["declared_before"]
+        done, kind, amount = False, "S", item["pending"] if item["pending"] > EPS else rest
     if not done:
         item["date_comptabilise"] = None
     item.update({
