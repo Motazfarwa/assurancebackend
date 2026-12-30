@@ -194,8 +194,10 @@ def _next_number(db: Session) -> str:
     return f"{prefix}{last + 1:06d}"
 
 
-def _issue(db: Session, contract: dict[str, Any], kind: str, start: date, amounts: dict[str, float], observation: str, user: str) -> str:
-    """Quittance d'avenant (kind 'P', premium owed) or ristourne ('R', premium returned) of the souscripteur, amounts > 0."""
+def _issue(db: Session, contract: dict[str, Any], kind: str, start: date, amounts: dict[str, float], observation: str, user: str,
+           payer: str | None = None) -> str:
+    """Quittance d'avenant (kind 'P', premium owed) or ristourne ('R', premium returned), amounts > 0: to the vehicle's
+    client (payer) when the avenant is about a vehicle, else to the souscripteur."""
     number = _next_number(db)
     net, total, commission = (round(amounts[key], 3) for key in ("prime_net", "prime_total", "commission"))
     db.execute(
@@ -213,7 +215,7 @@ def _issue(db: Session, contract: dict[str, Any], kind: str, start: date, amount
             )
         """),
         {
-            "n": number, "num_int": contract["num_int"], "code_client": contract["code_client"], "code_branche": contract["code_branche"],
+            "n": number, "num_int": contract["num_int"], "code_client": (payer or "").strip() or contract["code_client"], "code_branche": contract["code_branche"],
             "du": start, "au": start if kind == "P" else _day(contract["expiration"]), "periode": f"{start:%m/%Y}",
             "net": net, "total": total, "commission": commission, "taxe": round(max(total - net, 0), 3),
             "observation": observation[:50], "kind": kind, "user": user,
@@ -238,7 +240,9 @@ def _avenant(
     receipt = None
     if bill and abs(total) >= 0.001:
         sign = 1 if total > 0 else -1
-        receipt = _issue(db, contract, "P" if sign > 0 else "R", start, {key: value * sign for key, value in amounts.items()}, label, user)
+        # each client is charged with its own vehicle's avenant (the souscripteur for one about the whole contract)
+        receipt = _issue(db, contract, "P" if sign > 0 else "R", start, {key: value * sign for key, value in amounts.items()}, label, user,
+                         payer=(vehicle or {}).get("code_client"))
         # The legacy avenant record of the quittance (as the legacy software kept it).
         db.execute(
             text(
@@ -441,9 +445,11 @@ def _insert_vehicle(db: Session, contract: dict[str, Any], values: dict[str, Any
 
 
 def _vehicle_receipt(db: Session, contract: dict[str, Any], vehicle: dict[str, Any], payload: VehiculeIn, user: str) -> str:
-    """The vehicle's own quittance (its police fictive), charged to the souscripteur of the police mère (the contract's
-    client, who pays: AMICALE PNT for its pilots' vehicles); the vehicle keeps its own client in TPoliceFlotte. The
-    observation names the vehicle and its client. The contract's premiums are the sum of those of its vehicles."""
+    """The vehicle's own quittance (its police fictive), charged to the vehicle's own client, who pays it (the souscripteur
+    when the vehicle has none); it stays on the police mère (num_int) and so tied to its souscripteur (AMICALE PNT for its
+    pilots' vehicles). The observation names the vehicle and the police mère. The contract's premiums are the sum of
+    those of its vehicles: the global premium divided between the clients."""
+    payer = str(vehicle.get("code_client") or "").strip() or contract["code_client"]
     from app.routers.polices import CARTE_VERTE_DDL, CARTE_VERTE_INSERT, carte_verte_params  # here: polices imports records_search, which imports this module
 
     q = payload.quittance
@@ -461,11 +467,11 @@ def _vehicle_receipt(db: Session, contract: dict[str, Any], vehicle: dict[str, A
             )
         """),
         {
-            "n": number, "num_int": contract["num_int"], "code_client": contract["code_client"], "code_branche": contract["code_branche"],
+            "n": number, "num_int": contract["num_int"], "code_client": payer, "code_branche": contract["code_branche"],
             "date_saisie": q.date_saisie or datetime.now(), "date_emission": q.date_emission, "periode": q.periode,
             "prime_net": q.prime_net, "prime_total": q.prime_total, "commission": q.commission, "montant": q.montant_quittance, "solde": q.solde_quittance,
             "taxe": q.taxe, "timbre": q.timbre, "cout": q.cout_attestation, "attestation": q.num_attestation,
-            "observation": (q.observation or f"Flotte {vehicle['num_imat']} · client {vehicle.get('code_client') or contract['code_client']}")[:50], "user": user,
+            "observation": (q.observation or f"Flotte {vehicle['num_imat']} · police {str(contract.get('num_police') or contract['num_int']).strip()}")[:50], "user": user,
         },
     )
     if payload.carte_verte and (payload.carte_verte.du or payload.carte_verte.au):
