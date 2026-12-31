@@ -58,18 +58,31 @@ def _user(user: dict[str, Any]) -> str:
     return str(user.get("sub", ""))[:20]
 
 
-def _existing(db: Session) -> set[tuple[str, str]]:
-    """The (table, column) pairs of dbo, so a table missing from a database is skipped."""
-    rows = db.execute(text("SELECT table_name, column_name FROM information_schema.columns WHERE table_schema = 'dbo'")).all()
-    return {(table, column) for table, column in rows}
+def _existing(db: Session) -> dict[tuple[str, str], int | None]:
+    """The (table, column) pairs of dbo with their maximum length, so a table missing from a database is skipped."""
+    rows = db.execute(
+        text("SELECT table_name, column_name, character_maximum_length FROM information_schema.columns WHERE table_schema = 'dbo'")
+    ).all()
+    return {(table, column): size for table, column, size in rows}
 
 
-def _cascade(db: Session, refs: list[tuple[str, str]], old: str, new: str, existing: set[tuple[str, str]]) -> dict[str, int]:
-    """Replaces old by new in each (table, column); the lines changed per table."""
+def _check_length(existing: dict[tuple[str, str], int | None], table: str, column: str, new: str) -> None:
+    size = existing.get((table, column))
+    if size and len(new) > size:
+        raise HTTPException(status_code=422, detail=f"Le N° {new} est trop long ({len(new)} caractères) : {size} caractères au maximum ({table}).")
+
+
+def _cascade(db: Session, refs: list[tuple[str, str]], old: str, new: str, existing: dict[tuple[str, str], int | None]) -> dict[str, int]:
+    """Replaces old by new in each (table, column); the lines changed per table. Only the tables holding the old number
+    are updated: PostgreSQL checks the new value against the column size even when no line matches (e.g. the unused
+    TQuittance.num_quittance_Acompte, varchar(10), refused every 14-digit N° quittance)."""
     changed: dict[str, int] = {}
     for table, column in refs:
         if (table, column) not in existing:
             continue
+        if not db.execute(text(f'SELECT 1 FROM dbo."{table}" WHERE TRIM("{column}") = :old LIMIT 1'), {"old": old}).first():
+            continue
+        _check_length(existing, table, column, new)
         count = db.execute(text(f'UPDATE dbo."{table}" SET "{column}" = :new WHERE TRIM("{column}") = :old'), {"old": old, "new": new}).rowcount
         if count:
             changed[table] = changed.get(table, 0) + count
@@ -233,7 +246,7 @@ class NumberChange(BaseModel):
     nouveau: str = Field(min_length=1, max_length=30)
 
 
-def _rename_police(db: Session, old: str, new: str, user: str, existing: set[tuple[str, str]]) -> dict[str, int]:
+def _rename_police(db: Session, old: str, new: str, user: str, existing: dict[tuple[str, str], int | None]) -> dict[str, int]:
     polices = db.execute(
         text('SELECT DISTINCT TRIM(num_int) AS num_int, TRIM(num_police) AS num_police FROM dbo."TPolice" WHERE TRIM(num_police) = :o'),
         {"o": old},
@@ -245,6 +258,7 @@ def _rename_police(db: Session, old: str, new: str, user: str, existing: set[tup
     if db.execute(text('SELECT 1 FROM dbo."TPolice" WHERE TRIM(num_police) = :n OR TRIM(num_int) = :n'), {"n": new}).first():
         raise HTTPException(status_code=409, detail=f"Le N° police {new} existe déjà.")
     num_int = polices[0]["num_int"]
+    _check_length(existing, "TPolice", "num_police", new)
     # Most policies have their N° police as internal number: then the internal number, which links the quittances,
     # sinistres, bordereaux… to the police, changes too.
     with_int = num_int == old
@@ -261,7 +275,7 @@ def _rename_police(db: Session, old: str, new: str, user: str, existing: set[tup
     return changed
 
 
-def _rename_quittance(db: Session, old: str, new: str, user: str, existing: set[tuple[str, str]]) -> dict[str, int]:
+def _rename_quittance(db: Session, old: str, new: str, user: str, existing: dict[tuple[str, str], int | None]) -> dict[str, int]:
     found = db.execute(text('SELECT COUNT(*) FROM dbo."TQuittance" WHERE TRIM(num_quittance) = :o'), {"o": old}).scalar()
     if not found:
         raise HTTPException(status_code=404, detail=f"Aucune quittance N° {old}.")
@@ -269,6 +283,7 @@ def _rename_quittance(db: Session, old: str, new: str, user: str, existing: set[
         raise HTTPException(status_code=409, detail=f"Plusieurs quittances portent le N° {old} : impossible de savoir laquelle corriger.")
     if db.execute(text('SELECT 1 FROM dbo."TQuittance" WHERE TRIM(num_quittance) = :n'), {"n": new}).first():
         raise HTTPException(status_code=409, detail=f"Le N° quittance {new} existe déjà.")
+    _check_length(existing, "TQuittance", "num_quittance", new)
     changed = {"TQuittance": db.execute(
         text('UPDATE dbo."TQuittance" SET num_quittance = :new, "Update_User" = :u, "Update_Date" = now() WHERE TRIM(num_quittance) = :o'),
         {"new": new, "u": user, "o": old},
@@ -277,7 +292,7 @@ def _rename_quittance(db: Session, old: str, new: str, user: str, existing: set[
     return changed
 
 
-def _rename_attestation(db: Session, old: str, new: str, user: str, existing: set[tuple[str, str]]) -> dict[str, int]:
+def _rename_attestation(db: Session, old: str, new: str, user: str, existing: dict[tuple[str, str], int | None]) -> dict[str, int]:
     used = 'SELECT 1 FROM dbo."TQuittance" WHERE TRIM("Num_Attestation") = :n UNION ALL SELECT 1 FROM dbo."RQuittance_Attestation" WHERE TRIM("Num_Attestation") = :n'
     if not db.execute(text(used), {"n": old}).first():
         raise HTTPException(status_code=404, detail=f"Aucune attestation N° {old}.")
