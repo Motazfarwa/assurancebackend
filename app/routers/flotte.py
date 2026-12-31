@@ -549,7 +549,9 @@ def import_vehicles(num_int: str, payload: ImportIn, user: dict[str, Any] = Depe
             results.append({"num_imat": vehicle["num_imat"], "ok": True, "message": _message(vehicle, "ajouté")})
         except HTTPException as exc:
             savepoint.rollback()
-            results.append({"num_imat": line.num_imat, "ok": False, "message": str(exc.detail).removeprefix("CONFIRMER:")})
+            # confirmer: refused only because the vehicle is insured by another police en vigueur (can be forced)
+            results.append({"num_imat": line.num_imat, "ok": False, "confirmer": str(exc.detail).startswith("CONFIRMER:"),
+                            "message": str(exc.detail).removeprefix("CONFIRMER:")})
         except SQLAlchemyError as exc:
             savepoint.rollback()
             results.append({"num_imat": line.num_imat, "ok": False, "message": _fail(exc).detail})
