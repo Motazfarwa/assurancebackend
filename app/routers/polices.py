@@ -651,7 +651,10 @@ def get_client_polices(code_client: str):
                     p.etat,
                     p.prime_net,
                     p.prime_total,
-                    p.num_imat
+                    p.num_imat,
+                    -- a police flotte (as « Polices flotte » lists them): flagged, risque « FLOTTE… », or with vehicles
+                    (COALESCE(p.flotte, 'N') = 'O' OR UPPER(COALESCE(p.risque, '')) LIKE '%FLOTTE%'
+                     OR EXISTS (SELECT 1 FROM dbo."TPoliceFlotte" f WHERE TRIM(f.num_int) = TRIM(p.num_int))) AS est_flotte
                 FROM dbo."TPolice" p
 
                 LEFT JOIN LATERAL (

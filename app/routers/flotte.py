@@ -114,13 +114,19 @@ def _plate(value: Any) -> str:
     return "".join(str(value or "").split()).upper()
 
 
+# A police flotte: flagged (flotte 'O'), or one whose risque names it. The old software keeps its fleet contracts as plain
+# polices (flotte 'N', no vehicle in TPoliceFlotte, empty in the .BAK too) whose risque reads « FLOTTE », « FLOTTE AUTO »…:
+# AMICALE PNT, AMICALE PNC, AMICALE DE LA BFPME, SOTETEL… Their vehicles are the members' own polices (branches 999, 666…).
+FLEET_SQL = "(COALESCE(p.flotte, 'N') = 'O' OR UPPER(COALESCE(p.risque, '')) LIKE '%FLOTTE%')"
+
+
 def _contract(db: Session, num_int: str) -> dict[str, Any]:
     row = db.execute(
         text(
             'SELECT TRIM(p.num_int) AS num_int, TRIM(p.num_police) AS num_police, TRIM(p.code_client) AS code_client, '
             'TRIM(c.nom_client) AS nom_client, p.code_compagnie, TRIM(co.nom_compagnie) AS nom_compagnie, TRIM(p.code_branche) AS code_branche, '
             'p.effet, p.expiration, TRIM(p.echeance) AS echeance, p.duree, UPPER(TRIM(p.etat)) AS etat, TRIM(p.risque) AS risque, '
-            "COALESCE(p.flotte, 'N') = 'O' AS flotte "
+            f"{FLEET_SQL} AS flotte "
             'FROM dbo."TPolice" p LEFT JOIN dbo."TClient" c ON TRIM(c.code_client) = TRIM(p.code_client) '
             'LEFT JOIN dbo."TCompagnie" co ON co.code_compagnie = p.code_compagnie '
             "WHERE TRIM(p.num_int) = :n ORDER BY p.effet DESC NULLS LAST LIMIT 1"
@@ -290,7 +296,7 @@ def check_plate(plate: str, exclude: str = "", db: Session = Depends(get_db)) ->
 
 @router.get("")
 def list_fleets(code_client: str = "", db: Session = Depends(get_db)) -> dict[str, Any]:
-    """The polices flotte (flotte 'O', or with vehicles in TPoliceFlotte), those of a client when given: their number,
+    """The polices flotte (flotte 'O', risque « FLOTTE… », or with vehicles in TPoliceFlotte), those of a client when given: their number,
     souscripteur, compagnie, état, dates and vehicles (in the fleet / in all), the most recent first."""
     try:
         rows = db.execute(text(
@@ -300,7 +306,7 @@ def list_fleets(code_client: str = "", db: Session = Depends(get_db)) -> dict[st
             '(SELECT COUNT(*) FROM dbo."TPoliceFlotte" f WHERE TRIM(f.num_int) = TRIM(p.num_int)) AS vehicules '
             'FROM dbo."TPolice" p LEFT JOIN dbo."TClient" c ON TRIM(c.code_client) = TRIM(p.code_client) '
             'LEFT JOIN dbo."TCompagnie" k ON k.code_compagnie = p.code_compagnie '
-            'WHERE (p.flotte = \'O\' OR EXISTS (SELECT 1 FROM dbo."TPoliceFlotte" f WHERE TRIM(f.num_int) = TRIM(p.num_int))) '
+            f'WHERE ({FLEET_SQL} OR EXISTS (SELECT 1 FROM dbo."TPoliceFlotte" f WHERE TRIM(f.num_int) = TRIM(p.num_int))) '
             "AND (:client = '' OR TRIM(p.code_client) = :client) "
             'ORDER BY p.effet DESC NULLS LAST, TRIM(p.num_police) LIMIT 500'
         ), {"client": code_client.strip()}).mappings().all()
