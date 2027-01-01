@@ -276,6 +276,44 @@ def _avenant(
 # ---------------------------------------------------------------------------------------------
 # Contract and vehicles
 # ---------------------------------------------------------------------------------------------
+class PlatesIn(BaseModel):
+    plaques: list[str] = Field(min_length=1, max_length=500)
+    exclude: str = ""  # the police flotte being filled (its own vehicles are not a match)
+
+
+@router.post("/immatriculations/clients")
+def clients_of_plates(payload: PlatesIn, db: Session = Depends(get_db)) -> dict[str, Any]:
+    """For each registration of an imported list: the clients of the polices (and fleet vehicles) that insure it, the ones
+    en vigueur first, then the most recent: {plate: [{code_client, nom_client, num_police, etat, en_vigueur}]}."""
+    keys = sorted({_plate(plate) for plate in payload.plaques} - {""})
+    if not keys:
+        return {"clients": {}}
+    try:
+        rows = db.execute(text(
+            f"SELECT {PLATE_SQL.format(col='p.num_imat')} AS plaque, TRIM(p.code_client) AS code_client, TRIM(c.nom_client) AS nom_client, "
+            "TRIM(p.num_police) AS num_police, UPPER(TRIM(p.etat)) AS etat, p.effet, "
+            "(UPPER(TRIM(p.etat)) IN ('AN', 'RV') AND (p.expiration IS NULL OR p.expiration >= CURRENT_DATE)) AS en_vigueur "
+            'FROM dbo."TPolice" p LEFT JOIN dbo."TClient" c ON TRIM(c.code_client) = TRIM(p.code_client) '
+            f"WHERE {PLATE_SQL.format(col='p.num_imat')} = ANY(CAST(:keys AS text[])) AND TRIM(p.num_int) <> :x "
+            "UNION ALL "
+            f"SELECT {PLATE_SQL.format(col='f.num_imat')}, TRIM(f.code_client), TRIM(c.nom_client), TRIM(COALESCE(p.num_police, f.num_int)), "
+            f"UPPER(COALESCE(TRIM(f.etat), 'AN')), f.effet, ({ACTIVE_SQL}) "
+            'FROM dbo."TPoliceFlotte" f LEFT JOIN dbo."TPolice" p ON TRIM(p.num_int) = TRIM(f.num_int) '
+            'LEFT JOIN dbo."TClient" c ON TRIM(c.code_client) = TRIM(f.code_client) '
+            f"WHERE {PLATE_SQL.format(col='f.num_imat')} = ANY(CAST(:keys AS text[])) AND TRIM(f.num_int) <> :x "
+            "AND TRIM(COALESCE(f.code_client, '')) <> '' "
+            "ORDER BY 1, 7 DESC, 6 DESC NULLS LAST"
+        ), {"keys": keys, "x": payload.exclude.strip()}).mappings().all()
+    except SQLAlchemyError as exc:
+        raise _fail(exc) from exc
+    found: dict[str, list[dict[str, Any]]] = {}
+    for row in rows:
+        if not row["code_client"]:
+            continue
+        found.setdefault(row["plaque"], []).append({key: row[key] for key in ("code_client", "nom_client", "num_police", "etat", "en_vigueur")})
+    return {"clients": found}
+
+
 @router.get("/immatriculation/verifier")
 def check_plate(plate: str, exclude: str = "", db: Session = Depends(get_db)) -> dict[str, Any]:
     """Where a registration is in force, before its police flotte exists: refused in a fleet, to confirm on a policy."""
