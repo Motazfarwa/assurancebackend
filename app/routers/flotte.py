@@ -46,7 +46,7 @@ VEHICLE_SELECT = (
     "f.\"Circulation\" AS circulation, TRIM(f.risque) AS risque, TRIM(f.\"Garantie\") AS garantie, f.venale, f.neuf, f.capital, "
     "f.\"Franchise\" AS franchise, f.prime_net, f.commission, f.prime_total, TRIM(f.code_client) AS code_client, "
     "TRIM(c.nom_client) AS nom_client, f.code_benificiaire, f.effet, f.date_re, UPPER(TRIM(f.etat)) AS etat, "
-    "COALESCE(f.epave, 'N') AS epave, TRIM(f.obser) AS obser, "
+    "COALESCE(f.epave, 'N') AS epave, TRIM(f.obser) AS obser, UPPER(COALESCE(TRIM(f.\"TousRisque\"), 'N')) AS tous_risque_flag, "
     f"({ACTIVE_SQL}) AS actif, "
     '(SELECT COUNT(*) FROM dbo."Sinistre" s WHERE TRIM(s."Num_Int") = TRIM(f.num_int) '
     f"AND {CLAIM_PLATE} = {VEHICLE_PLATE}) AS nb_sinistres "
@@ -159,10 +159,46 @@ def _avenants(db: Session, num_int: str) -> list[dict[str, Any]]:
     return [{**_plain(row), "libelle": AVENANT_TYPES.get(row["type"], row["type"])} for row in rows]
 
 
+# Dommages cumulés (collision…) in a risque or a garantie, as the agency writes them: « +DC 5000D », « +DCOLL », « +DCOL »,
+# « +DOM COL(L) », « +D COL(L) », « +COL(L) », « +DOM(M) SF » (sans franchise), « +D.SUBIS » (dommages subis).
+_DC = re.compile(r"(^|[^A-Z])(DC|D\.?\s*COLL?|DOMM?\s*COLL?|COLL?|DOMM?\s*SF|D\.?\s*SUBIS)([^A-Z]|$)")
+# Tous risques: « TOUS RISQUES », « +TR », « +TRSF » (besides the TousRisque flag).
+_TR = re.compile(r"TOUS\s*RISQ|(^|[^A-Z])TR(SF)?([^A-Z]|$)")
+
+
+def _with_guarantees(db: Session, contract: dict[str, Any], vehicles: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """tous_risque / dommages_cumules of each vehicle: its own (TousRisque, « DC » in its risque or garanties), else those of
+    its police fictive (the police insuring the same registration, en vigueur and of the same client first): an imported
+    vehicle has only its plate, make and premiums, its garanties are on that police."""
+    digits = sorted({re.sub(r"\D", "", vehicle["num_imat"] or "") for vehicle in vehicles} - {""})
+    policies: dict[str, list[dict[str, Any]]] = {}
+    if digits:
+        rows = db.execute(text(
+            "SELECT TRIM(p.num_imat) AS plaque, TRIM(p.code_client) AS code_client, UPPER(TRIM(p.risque)) AS risque, "
+            "UPPER(COALESCE(TRIM(p.\"TousRisque\"), 'N')) AS tous_risque, TRIM(p.num_police) AS num_police, "
+            "(UPPER(TRIM(p.etat)) IN ('AN', 'RV') AND (p.expiration IS NULL OR p.expiration >= CURRENT_DATE)) AS en_vigueur "
+            'FROM dbo."TPolice" p '
+            "WHERE REGEXP_REPLACE(COALESCE(p.num_imat, ''), '\\D', '', 'g') = ANY(CAST(:d AS text[])) AND TRIM(p.num_int) <> :x "
+            "ORDER BY 6 DESC, p.effet DESC NULLS LAST"
+        ), {"d": digits, "x": contract["num_int"]}).mappings().all()
+        for row in rows:
+            policies.setdefault(_plate_key(row["plaque"]), []).append(dict(row))
+    for vehicle in vehicles:
+        own = f"{vehicle.get('risque') or ''} {vehicle.get('garantie') or ''}".upper()
+        candidates = policies.get(_plate_key(vehicle["num_imat"]), [])
+        police = next((item for item in candidates if item["code_client"] == vehicle.get("code_client")), candidates[0] if candidates else None)
+        vehicle["tous_risque"] = (vehicle.get("tous_risque_flag") == "O" or bool(_TR.search(own))
+                                  or bool(police and (police["tous_risque"] == "O" or _TR.search(police["risque"] or ""))))
+        vehicle["dommages_cumules"] = bool(_DC.search(own)) or bool(police and _DC.search(police["risque"] or ""))
+        vehicle["police_fictive"] = police["num_police"] if police else None
+        vehicle["risque_police"] = police["risque"] if police else None
+    return vehicles
+
+
 def _summary(db: Session, num_int: str) -> dict[str, Any]:
     _ensure_avenants(db)
     contract = _contract(db, num_int)
-    vehicles = _vehicles(db, num_int)
+    vehicles = _with_guarantees(db, contract, _vehicles(db, num_int))
     active = [vehicle for vehicle in vehicles if vehicle["actif"]]
     return {
         "contrat": contract,
