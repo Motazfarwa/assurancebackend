@@ -320,6 +320,7 @@ def clients_of_plates(payload: PlatesIn, db: Session = Depends(get_db)) -> dict[
     digits = sorted({re.sub(r"\D", "", key) for key in wanted} - {""})
     found: dict[str, list[dict[str, Any]]] = {}
     by_name: dict[str, list[dict[str, Any]]] = {}
+    by_receipt: dict[str, list[dict[str, Any]]] = {}
     try:
         if digits:
             # the registrations with the same digits, compared then on their full key (either order for RS)
@@ -355,9 +356,22 @@ def clients_of_plates(payload: PlatesIn, db: Session = Depends(get_db)) -> dict[
                 for form in forms:
                     if form in keys and client["code_client"]:
                         by_name.setdefault(keys[form], []).append({"code_client": client["code_client"], "nom_client": client["nom_client"]})
+            # A member without a client of his own: the old software bills his vehicle on the police flotte itself, to the
+            # client it chose (the souscripteur), with his name as observation (quittance 20261101056163 « MAALAOUI HAYDER »).
+            if payload.exclude.strip():
+                receipts = db.execute(text(
+                    'SELECT TRIM(q.observation) AS observation, TRIM(q.code_client) AS code_client, TRIM(c.nom_client) AS nom_client, '
+                    'TRIM(q.num_quittance) AS num_quittance FROM dbo."TQuittance" q LEFT JOIN dbo."TClient" c ON TRIM(c.code_client) = TRIM(q.code_client) '
+                    "WHERE TRIM(q.num_int) = :x AND TRIM(COALESCE(q.observation, '')) <> '' ORDER BY q.echeance DESC NULLS LAST"
+                ), {"x": payload.exclude.strip()}).mappings().all()
+                for receipt in receipts:
+                    form = _name_key(receipt["observation"])
+                    if form in keys and receipt["code_client"]:
+                        by_receipt.setdefault(keys[form], []).append({key: receipt[key] for key in ("code_client", "nom_client", "num_quittance")})
     except SQLAlchemyError as exc:
         raise _fail(exc) from exc
-    return {"clients": found, "par_nom": {name: list({item["code_client"]: item for item in items}.values()) for name, items in by_name.items()}}
+    distinct = lambda groups: {name: list({item["code_client"]: item for item in items}.values()) for name, items in groups.items()}
+    return {"clients": found, "par_nom": distinct(by_name), "par_quittance": distinct(by_receipt)}
 
 
 @router.get("/immatriculation/verifier")
