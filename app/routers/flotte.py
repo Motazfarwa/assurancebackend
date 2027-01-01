@@ -12,6 +12,8 @@ prorata temporis on the days left until the contract's expiration: a premium owe
 (dbo."TQuittance", type P, comptant, to the souscripteur), a premium returned gives a ristourne (type R, as entered in
 "Gestion des ristournes").
 """
+import re
+import unicodedata
 from datetime import date, datetime, timedelta
 from typing import Any, Literal
 
@@ -276,42 +278,86 @@ def _avenant(
 # ---------------------------------------------------------------------------------------------
 # Contract and vehicles
 # ---------------------------------------------------------------------------------------------
+def _plate_key(value: Any) -> str:
+    """A registration compared whatever its writing: spaces and case ignored, TN read TU, and the RS ones in either order
+    (the old software stores « 107337 RS » where the company's list reads « RS107337 »)."""
+    plate = _plate(value).replace("TN", "TU")
+    rs = re.fullmatch(r"RS(\d+)|(\d+)RS", plate)
+    return f"{rs.group(1) or rs.group(2)}RS" if rs else plate
+
+
+_NAME_PARTICLES = {"EP", "EPSE", "EPOUSE", "EPX", "VVE", "VEUVE", "NEE"}
+# the same first name written several ways (« MED », « MOHAMMED »… are MOHAMED)
+_NAME_ALIASES = {"MED": "MOHAMED", "MHD": "MOHAMED", "MOHAMMED": "MOHAMED", "MOHAMAD": "MOHAMED", "MOHAMMAD": "MOHAMED", "MUHAMMAD": "MOHAMED", "MOHAMED": "MOHAMED"}
+
+
+def _name_key(value: Any) -> str:
+    """A name compared on its words, whatever their order, the « EP / EPSE / NEE » particle and the spelling of MOHAMED:
+    « MANEL BRIGUI EPSE GHODHBANE » = « BRIGUI EP GHODHBANE MANEL », « BOUZID EP BEN JEMAA SABHA » = « BEN JEMAA NEE BOUZID SABHA »."""
+    plain = unicodedata.normalize("NFD", str(value or "")).encode("ascii", "ignore").decode().upper()
+    return " ".join(sorted(_NAME_ALIASES.get(word, word) for word in re.findall(r"[A-Z]+", plain) if word not in _NAME_PARTICLES))
+
+
+class ImportLine(BaseModel):
+    plaque: str = Field(default="", max_length=30)
+    nom: str = Field(default="", max_length=120)
+
+
 class PlatesIn(BaseModel):
-    plaques: list[str] = Field(min_length=1, max_length=500)
+    plaques: list[str] = Field(default_factory=list, max_length=500)
+    lignes: list[ImportLine] = Field(default_factory=list, max_length=500)  # plate and insured's name of each line
     exclude: str = ""  # the police flotte being filled (its own vehicles are not a match)
 
 
 @router.post("/immatriculations/clients")
 def clients_of_plates(payload: PlatesIn, db: Session = Depends(get_db)) -> dict[str, Any]:
-    """For each registration of an imported list: the clients of the polices (and fleet vehicles) that insure it, the ones
-    en vigueur first, then the most recent: {plate: [{code_client, nom_client, num_police, etat, en_vigueur}]}."""
-    keys = sorted({_plate(plate) for plate in payload.plaques} - {""})
-    if not keys:
-        return {"clients": {}}
+    """For an imported list: {clients: {plate as sent: [...]}} the clients of the polices (and fleet vehicles) insuring each
+    registration, the ones en vigueur first, then the most recent; {par_nom: {name as sent: [...]}} the clients whose name has
+    exactly the same words (order and « EP / EPSE » ignored). Nothing approximate: no match stays empty."""
+    plates = [line.plaque for line in payload.lignes] + list(payload.plaques)
+    names = [line.nom for line in payload.lignes if line.nom.strip()]
+    wanted = {_plate_key(plate): plate for plate in plates if _plate_key(plate)}
+    digits = sorted({re.sub(r"\D", "", key) for key in wanted} - {""})
+    found: dict[str, list[dict[str, Any]]] = {}
+    by_name: dict[str, list[dict[str, Any]]] = {}
     try:
-        rows = db.execute(text(
-            f"SELECT {PLATE_SQL.format(col='p.num_imat')} AS plaque, TRIM(p.code_client) AS code_client, TRIM(c.nom_client) AS nom_client, "
-            "TRIM(p.num_police) AS num_police, UPPER(TRIM(p.etat)) AS etat, p.effet, "
-            "(UPPER(TRIM(p.etat)) IN ('AN', 'RV') AND (p.expiration IS NULL OR p.expiration >= CURRENT_DATE)) AS en_vigueur "
-            'FROM dbo."TPolice" p LEFT JOIN dbo."TClient" c ON TRIM(c.code_client) = TRIM(p.code_client) '
-            f"WHERE {PLATE_SQL.format(col='p.num_imat')} = ANY(CAST(:keys AS text[])) AND TRIM(p.num_int) <> :x "
-            "UNION ALL "
-            f"SELECT {PLATE_SQL.format(col='f.num_imat')}, TRIM(f.code_client), TRIM(c.nom_client), TRIM(COALESCE(p.num_police, f.num_int)), "
-            f"UPPER(COALESCE(TRIM(f.etat), 'AN')), f.effet, ({ACTIVE_SQL}) "
-            'FROM dbo."TPoliceFlotte" f LEFT JOIN dbo."TPolice" p ON TRIM(p.num_int) = TRIM(f.num_int) '
-            'LEFT JOIN dbo."TClient" c ON TRIM(c.code_client) = TRIM(f.code_client) '
-            f"WHERE {PLATE_SQL.format(col='f.num_imat')} = ANY(CAST(:keys AS text[])) AND TRIM(f.num_int) <> :x "
-            "AND TRIM(COALESCE(f.code_client, '')) <> '' "
-            "ORDER BY 1, 7 DESC, 6 DESC NULLS LAST"
-        ), {"keys": keys, "x": payload.exclude.strip()}).mappings().all()
+        if digits:
+            # the registrations with the same digits, compared then on their full key (either order for RS)
+            rows = db.execute(text(
+                "SELECT TRIM(p.num_imat) AS plaque, TRIM(p.code_client) AS code_client, TRIM(c.nom_client) AS nom_client, "
+                "TRIM(p.num_police) AS num_police, UPPER(TRIM(p.etat)) AS etat, p.effet, "
+                "(UPPER(TRIM(p.etat)) IN ('AN', 'RV') AND (p.expiration IS NULL OR p.expiration >= CURRENT_DATE)) AS en_vigueur "
+                'FROM dbo."TPolice" p LEFT JOIN dbo."TClient" c ON TRIM(c.code_client) = TRIM(p.code_client) '
+                "WHERE REGEXP_REPLACE(COALESCE(p.num_imat, ''), '\\D', '', 'g') = ANY(CAST(:d AS text[])) AND TRIM(p.num_int) <> :x "
+                "UNION ALL "
+                "SELECT TRIM(f.num_imat), TRIM(f.code_client), TRIM(c.nom_client), TRIM(COALESCE(p.num_police, f.num_int)), "
+                f"UPPER(COALESCE(TRIM(f.etat), 'AN')), f.effet, ({ACTIVE_SQL}) "
+                'FROM dbo."TPoliceFlotte" f LEFT JOIN dbo."TPolice" p ON TRIM(p.num_int) = TRIM(f.num_int) '
+                'LEFT JOIN dbo."TClient" c ON TRIM(c.code_client) = TRIM(f.code_client) '
+                "WHERE REGEXP_REPLACE(COALESCE(f.num_imat, ''), '\\D', '', 'g') = ANY(CAST(:d AS text[])) AND TRIM(f.num_int) <> :x "
+                "AND TRIM(COALESCE(f.code_client, '')) <> '' "
+                "ORDER BY 7 DESC, 6 DESC NULLS LAST"
+            ), {"d": digits, "x": payload.exclude.strip()}).mappings().all()
+            for row in rows:
+                sent = wanted.get(_plate_key(row["plaque"]))
+                if sent is not None and row["code_client"]:
+                    found.setdefault(sent, []).append({key: row[key] for key in ("code_client", "nom_client", "num_police", "etat", "en_vigueur")})
+        if names:
+            keys = {_name_key(name): name for name in names if _name_key(name)}
+            clients = db.execute(text(
+                'SELECT TRIM(code_client) AS code_client, TRIM(nom_client) AS nom_client, TRIM(COALESCE("Prenom", \'\')) AS prenom FROM dbo."TClient"'
+            )).mappings().all()
+            for client in clients:
+                # the stored name, and name + prénom when the prénom is not already in it
+                forms = {_name_key(client["nom_client"])}
+                if client["prenom"] and client["prenom"].upper() not in str(client["nom_client"] or "").upper().split():
+                    forms.add(_name_key(f"{client['nom_client']} {client['prenom']}"))
+                for form in forms:
+                    if form in keys and client["code_client"]:
+                        by_name.setdefault(keys[form], []).append({"code_client": client["code_client"], "nom_client": client["nom_client"]})
     except SQLAlchemyError as exc:
         raise _fail(exc) from exc
-    found: dict[str, list[dict[str, Any]]] = {}
-    for row in rows:
-        if not row["code_client"]:
-            continue
-        found.setdefault(row["plaque"], []).append({key: row[key] for key in ("code_client", "nom_client", "num_police", "etat", "en_vigueur")})
-    return {"clients": found}
+    return {"clients": found, "par_nom": {name: list({item["code_client"]: item for item in items}.values()) for name, items in by_name.items()}}
 
 
 @router.get("/immatriculation/verifier")
