@@ -166,6 +166,20 @@ _DC = re.compile(r"(^|[^A-Z])(DC|D\.?\s*COLL?|DOMM?\s*COLL?|COLL?|DOMM?\s*SF|D\.
 _TR = re.compile(r"TOUS\s*RISQ|(^|[^A-Z])TR(SF)?([^A-Z]|$)")
 
 
+# The flotte prefix of the client mère (souscripteur of the police mère), as in « Préfixe flotte »: the clients mère
+# found in the data by their names, then any souscripteur named after the prefix (CTFCI has no client yet).
+FLOTTE_PREFIX_CLIENTS = {"1251": "999", "3681": "666", "3632": "777", "4905": "555"}
+FLOTTE_PREFIX_NAMES = (("PNT", "999"), ("PNC", "666"), ("BFPME", "777"), ("CTFCI", "888"), ("EXPAT", "555"))
+
+
+def flotte_prefix(code_client: Any, nom_client: Any) -> str | None:
+    code = str(code_client or "").strip()
+    if code in FLOTTE_PREFIX_CLIENTS:
+        return FLOTTE_PREFIX_CLIENTS[code]
+    words = re.findall(r"[A-Z]+", str(nom_client or "").upper())
+    return next((prefix for key, prefix in FLOTTE_PREFIX_NAMES if any(word.startswith(key) if key == "EXPAT" else word == key for word in words)), None)
+
+
 def _with_guarantees(db: Session, contract: dict[str, Any], vehicles: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """tous_risque / dommages_cumules of each vehicle: its own (TousRisque, « DC » in its risque or garanties), else those of
     its police fictive (the police insuring the same registration, en vigueur and of the same client first): an imported
@@ -183,6 +197,7 @@ def _with_guarantees(db: Session, contract: dict[str, Any], vehicles: list[dict[
         ), {"d": digits, "x": contract["num_int"]}).mappings().all()
         for row in rows:
             policies.setdefault(_plate_key(row["plaque"]), []).append(dict(row))
+    prefix = flotte_prefix(contract.get("code_client"), contract.get("nom_client"))
     for vehicle in vehicles:
         own = f"{vehicle.get('risque') or ''} {vehicle.get('garantie') or ''}".upper()
         candidates = policies.get(_plate_key(vehicle["num_imat"]), [])
@@ -191,6 +206,10 @@ def _with_guarantees(db: Session, contract: dict[str, Any], vehicles: list[dict[
                                   or bool(police and (police["tous_risque"] == "O" or _TR.search(police["risque"] or ""))))
         vehicle["dommages_cumules"] = bool(_DC.search(own)) or bool(police and _DC.search(police["risque"] or ""))
         vehicle["police_fictive"] = police["num_police"] if police else None
+        # its N° police fictive: the client's own police of the plate en vigueur, else the flotte prefix of the client
+        # mère + the N° of the police mère (999 + 012201038280), as in « Polices du client »
+        own_police = next((item for item in candidates if item["code_client"] == vehicle.get("code_client") and item["en_vigueur"]), None)
+        vehicle["num_police_fictive"] = own_police["num_police"] if own_police else (f"{prefix}{contract.get('num_police') or contract['num_int']}" if prefix else None)
         vehicle["risque_police"] = police["risque"] if police else None
     return vehicles
 

@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 from app.auth import require_current_user
 from app.database import get_db
 from app.routers.client_records import serialize, with_display_primes
-from app.routers.flotte import ACTIVE_SQL
+from app.routers.flotte import ACTIVE_SQL, flotte_prefix
 from app.quittance_a_payer import amounts_of
 
 
@@ -94,20 +94,6 @@ def search_policies(
     if "code_client" in params:
         items = _client_fleet_rows(db, params["code_client"], items)
     return {"items": items, "total": len(items)}
-
-
-# The flotte prefix of the client mère (souscripteur of the police mère), as in « Préfixe flotte »: the clients mère
-# found in the data by their names, then any souscripteur named after the prefix (CTFCI has no client yet).
-FLOTTE_PREFIX_CLIENTS = {"1251": "999", "3681": "666", "3632": "777", "4905": "555"}
-FLOTTE_PREFIX_NAMES = (("PNT", "999"), ("PNC", "666"), ("BFPME", "777"), ("CTFCI", "888"), ("EXPAT", "555"))
-
-
-def flotte_prefix(code_client: Any, nom_client: Any) -> str | None:
-    code = str(code_client or "").strip()
-    if code in FLOTTE_PREFIX_CLIENTS:
-        return FLOTTE_PREFIX_CLIENTS[code]
-    words = re.findall(r"[A-Z]+", str(nom_client or "").upper())
-    return next((prefix for key, prefix in FLOTTE_PREFIX_NAMES if any(word.startswith(key) if key == "EXPAT" else word == key for word in words)), None)
 
 
 def _plate(value: Any) -> str:
