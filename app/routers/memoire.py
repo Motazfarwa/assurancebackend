@@ -380,7 +380,7 @@ def memoire_pdf(client: dict[str, Any], rows: list[dict[str, Any]],
 
 # The documents sent to the clients (app table, created when the first one is sent): the Etat des impayés shows when each
 # client last received its mémoire, the mémoire and the Gestion des sinistres the last one sent to the client searched.
-# objet: memoire, sinistre, quittance or polices (the rows sent before this column existed are mémoires).
+# objet: memoire, sinistre, quittance, polices or flotte (the rows sent before this column existed are mémoires).
 ENVOIS_DDL = """
 CREATE TABLE IF NOT EXISTS dbo."TMemoireEnvoi" (
     id serial PRIMARY KEY, code_client varchar(8) NOT NULL, canal varchar(10) NOT NULL, destinataire varchar(200),
@@ -389,7 +389,7 @@ CREATE TABLE IF NOT EXISTS dbo."TMemoireEnvoi" (
 """
 ENVOIS_OBJET_DDL = """ALTER TABLE dbo."TMemoireEnvoi" ADD COLUMN IF NOT EXISTS objet varchar(12) NOT NULL DEFAULT 'memoire',
     ADD COLUMN IF NOT EXISTS reference varchar(30)"""  # reference: the document sent (the N° of the sinistre)
-OBJETS = ("memoire", "sinistre", "quittance", "polices")
+OBJETS = ("memoire", "sinistre", "quittance", "polices", "flotte")
 
 
 def _envois_ready(db: Session) -> bool:
@@ -439,7 +439,7 @@ def _file_name(code: str) -> str:
 
 
 @router.get("/{code_client}/dernier-envoi")
-def last_sending(code_client: str, objet: str = Query(default="memoire", pattern="^(memoire|sinistre|quittance|polices)$"),
+def last_sending(code_client: str, objet: str = Query(default="memoire", pattern="^(memoire|sinistre|quittance|polices|flotte)$"),
                  reference: str = Query(default="", max_length=30),
                  user: dict[str, Any] = Depends(require_current_user), db: Session = Depends(get_db)) -> dict[str, Any]:
     """The last document of this kind sent to the client (any canal): { dernier: { date, canal, destinataire } | null };
@@ -635,7 +635,7 @@ class QuittanceEnvoi(BaseModel):
     message: str = Field(default="", max_length=4000)
     fichier: str = Field(min_length=5, max_length=120, pattern=r"^[\w .\-]+\.pdf$")
     pdf: str = Field(min_length=20, max_length=8_000_000)
-    objet: str = Field(default="quittance", pattern="^(quittance|sinistre|polices)$")  # what is sent, kept with its date
+    objet: str = Field(default="quittance", pattern="^(quittance|sinistre|polices|flotte)$")  # what is sent, kept with its date
     reference: str = Field(default="", max_length=30)  # the N° of the sinistre sent
 
 

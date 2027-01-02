@@ -32,7 +32,7 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/messages", tags=["Messages"], dependencies=[Depends(require_current_user)])
 
-KINDS = {"memoire": "Mémoire de règlement", "sinistre": "Déclaration de sinistre", "quittance": "Quittance", "polices": "Liste des polices"}
+KINDS = {"memoire": "Mémoire de règlement", "sinistre": "Déclaration de sinistre", "quittance": "Quittance", "polices": "Liste des polices", "flotte": "Polices flotte"}
 # the same messages in Italian, sent to the clients of Italian nationality (key followed by « _it »)
 KINDS.update({f"{cle}_it": f"{titre} (italien)" for cle, titre in list(KINDS.items())})
 AUTO = "traduction automatique"  # modifie_par of an Italian message translated by the app
