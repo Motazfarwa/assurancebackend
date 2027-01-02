@@ -90,7 +90,66 @@ def search_policies(
         ),
         params,
     ).mappings().all()
-    return {"items": with_display_primes(db, [serialize(row) for row in rows]), "total": len(rows)}
+    items = with_display_primes(db, [serialize(row) for row in rows])
+    if "code_client" in params:
+        items = _client_fleet_rows(db, params["code_client"], items)
+    return {"items": items, "total": len(items)}
+
+
+def _plate(value: Any) -> str:
+    return re.sub(r"\D", "", str(value or ""))
+
+
+def _client_fleet_rows(db: Session, code_client: str, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The police flotte of another souscripteur where the client has vehicles: each vehicle with its police fictive (the
+    police of the same plate, the client's and en vigueur first, as in « Véhicules de la flotte ») and its own primes.
+    A vehicle whose police fictive is already listed is shown on that row (« Flotte … · souscripteur »); the fleet row
+    keeps the others, with their primes (not the whole contract's) and the client's code / nom, and goes when none is left."""
+    fleets = [item for item in items if item.get("vehicules_client")]
+    if not fleets:
+        return items
+    ids = sorted({str(item["num_int"]).strip() for item in fleets})
+    vehicles = db.execute(text(
+        'SELECT TRIM(f.num_int) AS num_int, TRIM(f.num_imat) AS num_imat, f.prime_net, f.commission, f.prime_total '
+        f'FROM dbo."TPoliceFlotte" f WHERE TRIM(f.num_int) = ANY(:ids) AND TRIM(f.code_client) = :c AND {ACTIVE_SQL} ORDER BY TRIM(f.ordre)'
+    ), {"ids": ids, "c": code_client}).mappings().all()
+    digits = sorted({_plate(vehicle["num_imat"]) for vehicle in vehicles} - {""})
+    fictives: dict[str, list[dict[str, Any]]] = {}
+    if digits:
+        for row in db.execute(text(
+            "SELECT TRIM(p.num_int) AS num_int, TRIM(p.num_police) AS num_police, TRIM(p.code_client) AS code_client, "
+            "REGEXP_REPLACE(COALESCE(p.num_imat, ''), '\\D', '', 'g') AS plaque, "
+            "(UPPER(TRIM(p.etat)) IN ('AN', 'RV') AND (p.expiration IS NULL OR p.expiration >= CURRENT_DATE)) AS en_vigueur "
+            'FROM dbo."TPolice" p '
+            "WHERE REGEXP_REPLACE(COALESCE(p.num_imat, ''), '\\D', '', 'g') = ANY(CAST(:d AS text[])) AND NOT (TRIM(p.num_int) = ANY(:ids)) "
+            "ORDER BY (TRIM(p.code_client) = :c) DESC, 5 DESC, p.effet DESC NULLS LAST"
+        ), {"d": digits, "ids": ids, "c": code_client}).mappings().all():
+            fictives.setdefault(row["plaque"], []).append(dict(row))
+    name = db.execute(text('SELECT TRIM(nom_client) FROM dbo."TClient" WHERE TRIM(code_client) = :c'), {"c": code_client}).scalar() or ""
+    listed = {str(item.get("num_int") or "").strip(): item for item in items if not item.get("vehicules_client")}
+    dropped: set[int] = set()
+    for item in fleets:
+        contract = str(item["num_int"]).strip()
+        flotte = {"flotte_police": item.get("num_police") or contract, "souscripteur_code": str(item.get("code_client") or "").strip(),
+                  "souscripteur_nom": item.get("nom_client") or ""}
+        left = []
+        for vehicle in (v for v in vehicles if v["num_int"] == contract):
+            fictive = (fictives.get(_plate(vehicle["num_imat"])) or [None])[0]
+            own = listed.get(fictive["num_int"]) if fictive else None
+            if own is not None:
+                own.update(flotte, flotte_vehicules=", ".join(filter(None, [own.get("flotte_vehicules"), vehicle["num_imat"]])))
+            else:
+                left.append((vehicle, fictive))
+        if not left:
+            dropped.add(id(item))
+            continue
+        total = lambda key: round(sum(float(vehicle[key] or 0) for vehicle, _ in left), 3)
+        # the row is the client's (code / nom), the contract's souscripteur apart
+        item.update(flotte, code_client=code_client, nom_client=name, vehicules_client=", ".join(vehicle["num_imat"] for vehicle, _ in left),
+                    police_fictive=", ".join(fictive["num_police"] for _, fictive in left if fictive) or None,
+                    prime_net_aff=total("prime_net"), commission_aff=total("commission"), prime_total_aff=total("prime_total"),
+                    tc_aff=None, quittance_aff=None)
+    return [item for item in items if id(item) not in dropped]
 
 
 POLICY_ORDERS = {
