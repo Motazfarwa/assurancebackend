@@ -96,15 +96,30 @@ def search_policies(
     return {"items": items, "total": len(items)}
 
 
+# The flotte prefix of the client mère (souscripteur of the police mère), as in « Préfixe flotte »: the clients mère
+# found in the data by their names, then any souscripteur named after the prefix (CTFCI has no client yet).
+FLOTTE_PREFIX_CLIENTS = {"1251": "999", "3681": "666", "3632": "777", "4905": "555"}
+FLOTTE_PREFIX_NAMES = (("PNT", "999"), ("PNC", "666"), ("BFPME", "777"), ("CTFCI", "888"), ("EXPAT", "555"))
+
+
+def flotte_prefix(code_client: Any, nom_client: Any) -> str | None:
+    code = str(code_client or "").strip()
+    if code in FLOTTE_PREFIX_CLIENTS:
+        return FLOTTE_PREFIX_CLIENTS[code]
+    words = re.findall(r"[A-Z]+", str(nom_client or "").upper())
+    return next((prefix for key, prefix in FLOTTE_PREFIX_NAMES if any(word.startswith(key) if key == "EXPAT" else word == key for word in words)), None)
+
+
 def _plate(value: Any) -> str:
     return re.sub(r"\D", "", str(value or ""))
 
 
 def _client_fleet_rows(db: Session, code_client: str, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """The police flotte of another souscripteur where the client has vehicles: each vehicle with its police fictive (the
-    police of the same plate, the client's and en vigueur first, as in « Véhicules de la flotte ») and its own primes.
-    A vehicle whose police fictive is already listed is shown on that row (« Flotte … · souscripteur »); the fleet row
-    keeps the others, with their primes (not the whole contract's) and the client's code / nom, and goes when none is left."""
+    """The police flotte of another souscripteur where the client has vehicles. A vehicle whose police fictive (the police
+    of the same plate, the client's and en vigueur first, as in « Véhicules de la flotte ») is already listed is shown on
+    that row (« Flotte … · souscripteur »); the fleet row keeps the others, as the client's police fictive: N° = flotte
+    prefix of the client mère + N° police mère (999 + 012201038280), their primes (not the whole contract's), the client's
+    code / nom. It goes when no vehicle is left."""
     fleets = [item for item in items if item.get("vehicules_client")]
     if not fleets:
         return items
@@ -143,10 +158,12 @@ def _client_fleet_rows(db: Session, code_client: str, items: list[dict[str, Any]
         if not left:
             dropped.add(id(item))
             continue
+        # the N° police fictive of the client's vehicles: the flotte prefix of the client mère + the N° of the police mère
+        prefix = flotte_prefix(flotte["souscripteur_code"], flotte["souscripteur_nom"])
         total = lambda key: round(sum(float(vehicle[key] or 0) for vehicle, _ in left), 3)
         # the row is the client's (code / nom), the contract's souscripteur apart
         item.update(flotte, code_client=code_client, nom_client=name, vehicules_client=", ".join(vehicle["num_imat"] for vehicle, _ in left),
-                    police_fictive=", ".join(fictive["num_police"] for _, fictive in left if fictive) or None,
+                    police_fictive=f"{prefix}{flotte['flotte_police']}" if prefix else None,
                     prime_net_aff=total("prime_net"), commission_aff=total("commission"), prime_total_aff=total("prime_total"),
                     tc_aff=None, quittance_aff=None)
     return [item for item in items if id(item) not in dropped]
