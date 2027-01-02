@@ -79,7 +79,7 @@ DDL = [
         PRIMARY KEY ("Demande_Id", "Nom_Utilisateur")
     )""",
 ]
-CHANNELS = {"telephone": "Téléphone", "email": "Email", "whatsapp": "WhatsApp"}
+CHANNELS = {"telephone": "Téléphone", "email": "Email", "whatsapp": "WhatsApp", "sur_place": "Sur place"}
 NOW = "(now() AT TIME ZONE 'Africa/Tunis')"
 STATES = {"fait": "Fait", "en_cours": "En cours", "a_faire": "À faire"}
 ACTIONS = {"Ajout": "ajouts", "Modification": "modifications", "Suppresion": "suppressions", "Impression": "impressions",
@@ -111,7 +111,7 @@ def when(task: dict[str, Any]) -> str:
 
 
 class DemandeJour(BaseModel):
-    canaux: list[str] = Field(default_factory=list, max_length=3)
+    canaux: list[str] = Field(default_factory=list, max_length=4)
     demande: str = Field(default="", max_length=500)
     observation: str = Field(default="", max_length=1500)
 
@@ -481,7 +481,7 @@ def set_params(payload: ParamsIn, user: dict[str, Any] = Depends(require_current
 
 class DemandeIn(BaseModel):
     client: str = Field(default="", max_length=150)
-    canaux: list[str] = Field(default_factory=list, max_length=3)
+    canaux: list[str] = Field(default_factory=list, max_length=4)
     demande: str = Field(min_length=1, max_length=1000)
     observation: str = Field(default="", max_length=1500)
     cible_type: str = Field(pattern="^(utilisateur|agence)$")
@@ -513,13 +513,19 @@ def _client_names(db: Session, rows: list[dict[str, Any]]) -> dict[str, str]:
 
 
 def _request_out(row: dict[str, Any], assignments: list[dict[str, Any]], names: dict[str, str] | None = None) -> dict[str, Any]:
+    """A request with each assigned user. A request assigned to several users is handled as soon as one of them handled it:
+    it is then « traitée » for all (traitee_par: who handled it first, with the date and reply)."""
     stamp = lambda value: value.isoformat(timespec="minutes") if value else None  # noqa: E731
     canaux = row["Canaux"] if isinstance(row["Canaux"], list) else json.loads(row["Canaux"] or "[]")
     client = (row["Client"] or "").strip()
+    handled = sorted((a for a in assignments if a["Statut"] == "traitee"), key=lambda a: a["Date_Traitement"] or dt.datetime.max)
+    first = handled[0] if handled else None
     return {"id": row["Id"], "client": client, "client_nom": (names or {}).get(client, ""), "canaux": canaux, "demande": row["Demande"], "observation": row["Observation"] or "",
             "cible_type": row["Cible_Type"], "cible": row["Cible"] or "", "cree_par": row["Cree_Par"], "date_creation": stamp(row["Date_Creation"]),
-            "affectations": [{"utilisateur": a["Nom_Utilisateur"], "statut": a["Statut"], "reponse": a["Reponse"] or "",
-                              "date_traitement": stamp(a["Date_Traitement"])} for a in assignments]}
+            "statut": "traitee" if first else "a_traiter", "traitee_par": first["Nom_Utilisateur"] if first else None,
+            "date_traitement": stamp(first["Date_Traitement"]) if first else None, "reponse": (first["Reponse"] or "") if first else "",
+            "affectations": [{"utilisateur": a["Nom_Utilisateur"], "statut": "traitee" if first else a["Statut"], "traitee_par": first["Nom_Utilisateur"] if first else None,
+                              "reponse": a["Reponse"] or "", "date_traitement": stamp(a["Date_Traitement"] or (first["Date_Traitement"] if first else None))} for a in assignments]}
 
 
 @router.get("/demandes/destinataires")
@@ -552,6 +558,31 @@ def create_request(payload: DemandeIn, user: dict[str, Any] = Depends(require_cu
     """Records a client request and assigns it to the chosen users, or to every user of the agency."""
     _require_admin(user)
     _ensure(db)
+    names, target = _targets(db, payload)
+    demande = payload.demande.strip()
+    if not demande:
+        raise HTTPException(status_code=422, detail="Écrivez la demande du client.")
+    new_id = db.execute(text(f'''
+        INSERT INTO dbo."TDemandeClient" ("Client", "Canaux", "Demande", "Observation", "Cible_Type", "Cible", "Cree_Par", "Date_Creation")
+        VALUES (:c, CAST(:k AS jsonb), :d, :o, :t, :g, :u, {NOW}) RETURNING "Id"'''),
+        {"c": payload.client.strip(), "k": json.dumps([c for c in CHANNELS if c in payload.canaux]), "d": demande,
+         "o": payload.observation.strip(), "t": payload.cible_type, "g": target[:150], "u": str(user["sub"])[:50]}).scalar()
+    for name in names:
+        db.execute(text('INSERT INTO dbo."TDemandeAffectation" ("Demande_Id", "Nom_Utilisateur") VALUES (:i, :u)'), {"i": new_id, "u": name[:50]})
+    db.commit()
+    return _one_request(db, new_id)
+
+
+def _one_request(db: Session, request_id: int) -> dict[str, Any]:
+    row = db.execute(text('SELECT * FROM dbo."TDemandeClient" WHERE "Id" = :i'), {"i": request_id}).mappings().first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Demande introuvable.")
+    assignments = db.execute(text('SELECT * FROM dbo."TDemandeAffectation" WHERE "Demande_Id" = :i ORDER BY LOWER("Nom_Utilisateur")'), {"i": request_id}).mappings().all()
+    return _request_out(dict(row), [dict(a) for a in assignments], _client_names(db, [dict(row)]))
+
+
+def _targets(db: Session, payload: DemandeIn) -> tuple[list[str], str]:
+    """The users a request goes to (the ones chosen, or every user of the agency) and the target shown."""
     staff = _staff(db)
     if payload.cible_type == "agence":
         agence = payload.agence.strip()
@@ -565,20 +596,34 @@ def create_request(payload: DemandeIn, user: dict[str, Any] = Depends(require_cu
         if not names:
             raise HTTPException(status_code=422, detail="Choisissez au moins un utilisateur.")
         target = ", ".join(names)
+    return names, target
+
+
+@router.put("/demandes/{request_id}")
+def update_request(request_id: int, payload: DemandeIn, user: dict[str, Any] = Depends(require_current_user), db: Session = Depends(get_db)) -> dict[str, Any]:
+    """« Modifier » a request: its client, canaux, demande, observation and users. A user kept keeps his state (traitée…);
+    a user taken off loses the request; a user added gets it « à traiter »."""
+    _require_admin(user)
+    _ensure(db)
+    if not db.execute(text('SELECT 1 FROM dbo."TDemandeClient" WHERE "Id" = :i'), {"i": request_id}).first():
+        raise HTTPException(status_code=404, detail="Demande introuvable.")
+    names, target = _targets(db, payload)
     demande = payload.demande.strip()
     if not demande:
         raise HTTPException(status_code=422, detail="Écrivez la demande du client.")
-    new_id = db.execute(text(f'''
-        INSERT INTO dbo."TDemandeClient" ("Client", "Canaux", "Demande", "Observation", "Cible_Type", "Cible", "Cree_Par", "Date_Creation")
-        VALUES (:c, CAST(:k AS jsonb), :d, :o, :t, :g, :u, {NOW}) RETURNING "Id"'''),
-        {"c": payload.client.strip(), "k": json.dumps([c for c in CHANNELS if c in payload.canaux]), "d": demande,
-         "o": payload.observation.strip(), "t": payload.cible_type, "g": target[:150], "u": str(user["sub"])[:50]}).scalar()
+    db.execute(text('''UPDATE dbo."TDemandeClient" SET "Client" = :c, "Canaux" = CAST(:k AS jsonb), "Demande" = :d, "Observation" = :o,
+                      "Cible_Type" = :t, "Cible" = :g WHERE "Id" = :i'''),
+               {"i": request_id, "c": payload.client.strip(), "k": json.dumps([c for c in CHANNELS if c in payload.canaux]), "d": demande,
+                "o": payload.observation.strip(), "t": payload.cible_type, "g": target[:150]})
+    db.execute(text('DELETE FROM dbo."TDemandeAffectation" WHERE "Demande_Id" = :i AND NOT (LOWER("Nom_Utilisateur") = ANY(:n))'),
+               {"i": request_id, "n": [name.lower() for name in names]})
     for name in names:
-        db.execute(text('INSERT INTO dbo."TDemandeAffectation" ("Demande_Id", "Nom_Utilisateur") VALUES (:i, :u)'), {"i": new_id, "u": name[:50]})
+        kept = db.execute(text('SELECT 1 FROM dbo."TDemandeAffectation" WHERE "Demande_Id" = :i AND LOWER("Nom_Utilisateur") = LOWER(CAST(:u AS varchar))'),
+                          {"i": request_id, "u": name[:50]}).first()
+        if not kept:
+            db.execute(text('INSERT INTO dbo."TDemandeAffectation" ("Demande_Id", "Nom_Utilisateur") VALUES (:i, :u)'), {"i": request_id, "u": name[:50]})
     db.commit()
-    row = db.execute(text('SELECT * FROM dbo."TDemandeClient" WHERE "Id" = :i'), {"i": new_id}).mappings().first()
-    assignments = db.execute(text('SELECT * FROM dbo."TDemandeAffectation" WHERE "Demande_Id" = :i ORDER BY LOWER("Nom_Utilisateur")'), {"i": new_id}).mappings().all()
-    return _request_out(dict(row), [dict(a) for a in assignments], _client_names(db, [dict(row)]))
+    return _one_request(db, request_id)
 
 
 @router.delete("/demandes/{request_id}")
@@ -596,25 +641,34 @@ def delete_request(request_id: int, user: dict[str, Any] = Depends(require_curre
 def my_requests(user: dict[str, Any] = Depends(require_current_user), db: Session = Depends(get_db)) -> dict[str, Any]:
     """The requests assigned to me: those to handle, and those handled in the last 7 days."""
     _ensure(db)
+    # the request is handled as soon as one of its users handled it (t: the first handling, by anyone)
     rows = db.execute(text(f'''
-        SELECT d.*, a."Statut", a."Reponse", a."Date_Traitement" FROM dbo."TDemandeAffectation" a JOIN dbo."TDemandeClient" d ON d."Id" = a."Demande_Id"
-        WHERE LOWER(a."Nom_Utilisateur") = LOWER(:u) AND (a."Statut" <> \'traitee\' OR a."Date_Traitement" >= {NOW} - INTERVAL \'7 days\')
-        ORDER BY a."Statut" = \'traitee\', d."Id" DESC'''), {"u": str(user["sub"])}).mappings().all()
+        SELECT d.*, t."Nom_Utilisateur" AS traitee_par, t."Reponse" AS reponse_t, t."Date_Traitement" AS date_t
+        FROM dbo."TDemandeAffectation" a JOIN dbo."TDemandeClient" d ON d."Id" = a."Demande_Id"
+        LEFT JOIN LATERAL (SELECT x."Nom_Utilisateur", x."Reponse", x."Date_Traitement" FROM dbo."TDemandeAffectation" x
+                           WHERE x."Demande_Id" = d."Id" AND x."Statut" = \'traitee\' ORDER BY x."Date_Traitement" NULLS LAST LIMIT 1) t ON true
+        WHERE LOWER(a."Nom_Utilisateur") = LOWER(:u) AND (t."Nom_Utilisateur" IS NULL OR t."Date_Traitement" >= {NOW} - INTERVAL \'7 days\')
+        ORDER BY t."Nom_Utilisateur" IS NOT NULL, d."Id" DESC'''), {"u": str(user["sub"])}).mappings().all()
     items = []
     names = _client_names(db, [dict(r) for r in rows])
     for r in rows:
         out = _request_out(dict(r), [], names)
         out.pop("affectations")
-        out.update({"statut": r["Statut"], "reponse": r["Reponse"] or "",
-                    "date_traitement": r["Date_Traitement"].isoformat(timespec="minutes") if r["Date_Traitement"] else None})
+        out.update({"statut": "traitee" if r["traitee_par"] else "a_traiter", "traitee_par": r["traitee_par"], "reponse": r["reponse_t"] or "",
+                    "date_traitement": r["date_t"].isoformat(timespec="minutes") if r["date_t"] else None})
         items.append(out)
     return {"items": items}
 
 
 @router.post("/moi/demandes/{request_id}/traiter")
 def handle_request(request_id: int, payload: TraiterIn, user: dict[str, Any] = Depends(require_current_user), db: Session = Depends(get_db)) -> dict[str, Any]:
-    """Marks a request assigned to me as handled, with a reply."""
+    """Marks a request assigned to me as handled, with a reply: it is then handled for all its users. Already handled by
+    another user: refused (his handling stays)."""
     _ensure(db)
+    other = db.execute(text('''SELECT "Nom_Utilisateur" FROM dbo."TDemandeAffectation" WHERE "Demande_Id" = :i AND "Statut" = \'traitee\'
+                              ORDER BY "Date_Traitement" NULLS LAST LIMIT 1'''), {"i": request_id}).scalar()
+    if other:
+        raise HTTPException(status_code=409, detail=f"Cette demande a déjà été traitée par {other}.")
     done = db.execute(text(f'''UPDATE dbo."TDemandeAffectation" SET "Statut" = \'traitee\', "Reponse" = :r, "Date_Traitement" = {NOW}
                               WHERE "Demande_Id" = :i AND LOWER("Nom_Utilisateur") = LOWER(:u)'''),
                       {"i": request_id, "u": str(user["sub"]), "r": payload.reponse.strip()}).rowcount
